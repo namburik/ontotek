@@ -33,8 +33,11 @@ via `extra_measures`.
 
 Scoped to `mltek/alpha.v_stock_features` (real stock feature data, same
 Postgres database as ontotek → default Cube datasource, no `data_source:`
-needed) and `novatek.public.movie_trends` (separate Postgres database on the
-same local cluster → its own `data_source: novatek`, see SCHEMA_INFO).
+needed) and tamashavibe's normalized title tables `tamasha_title_mstr` /
+`_global` / `_local` (separate Postgres database on the same local cluster →
+its own `data_source: tamashavibe`, see SCHEMA_INFO). Their FK joins
+(global/local → mstr) are auto-derived; the reverse mstr → global/local joins
+come from cube_overlays.json so any of the three can be a query's root.
 """
 import json
 import os
@@ -59,20 +62,20 @@ TYPE_MAP = {
 
 SOURCES = {
     "alpha": "mltek_alpha.mltek.alpha",
-    "novatek": "novatek.novatek.public",
+    "tamashavibe": "tamashavibe.tamashavibe.public",
 }
 # source_key -> (Postgres schema name for sql_table, Cube data_source name or
 # "" for the default datasource). alpha lives in the same `mltek` Postgres
 # database as ontotek, so it shares the default datasource/connection.
-# novatek is a separate Postgres database (same local cluster) — needs its
-# own Cube data_source, wired up in docker-compose.yml's CUBEJS_DS_NOVATEK_*.
+# tamashavibe is a separate Postgres database (same local cluster) — needs
+# its own Cube data_source, wired up in docker-compose.yml's CUBEJS_DS_TAMASHAVIBE_*.
 SCHEMA_INFO = {
     "alpha": ("alpha", ""),
-    "novatek": ("public", "novatek"),
+    "tamashavibe": ("public", "tamashavibe"),
 }
 TABLES = {
     "alpha": ["v_stock_features"],
-    "novatek": ["movie_trends"],
+    "tamashavibe": ["tamasha_title_mstr", "tamasha_title_global", "tamasha_title_local"],
 }
 
 # __file__ isn't a real filesystem path in Cube's Python model executor (just

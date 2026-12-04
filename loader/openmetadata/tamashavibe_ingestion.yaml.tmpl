@@ -1,21 +1,23 @@
-# Ingests novatek's `movie_trends` table (real movie catalog + box-office/streaming
-# trend data, separate Postgres database `novatek` on the same local cluster) into
-# OpenMetadata as its own service, for the "Movies" domain.
+# Ingests tamashavibe's normalized title tables (tamasha_title_mstr = one row per
+# title, tamasha_title_global = per-title attributes, tamasha_title_local = per country
+# x screen_type availability/popularity) from the separate Postgres database
+# `tamashavibe` on the same local cluster
+# into OpenMetadata as its own service, for the "Movies" domain.
 #
-# Uses novatek_reader, a least-privilege role scoped to SELECT on movie_trends only
-# (see loader/openmetadata/render_novatek_ingestion_yaml.sh's companion setup).
+# Uses tamashavibe_reader, a least-privilege role scoped to SELECT on those three tables only
+# (see loader/openmetadata/render_tamashavibe_ingestion_yaml.sh's companion setup).
 
 source:
   type: postgres
-  serviceName: novatek
+  serviceName: tamashavibe
   serviceConnection:
     config:
       type: Postgres
-      username: novatek_reader
+      username: tamashavibe_reader
       authType:
         password: __READER_PW__
       hostPort: host.docker.internal:5432
-      database: novatek
+      database: tamashavibe
   sourceConfig:
     config:
       type: DatabaseMetadata
@@ -24,7 +26,7 @@ source:
           - ^public$
       tableFilterPattern:
         includes:
-          - ^movie_trends$
+          - ^tamasha_title_(mstr|global|local)$
       includeTables: true
       includeViews: false
       markDeletedSchemas: true

@@ -57,6 +57,13 @@ OM_TOKEN = os.environ["OPENMETADATA_JWT_TOKEN"]
 PG_URI = os.environ["POSTGRES_READ_ONLY_URI"]
 HEADERS = {"Authorization": f"Bearer {OM_TOKEN}"}
 
+# How many distinct values per dimension are held in memory. Everything up to
+# this cap is the in-memory allowlist; past it, a dimension is flagged
+# values_truncated and server.py falls back to value_exists() (a
+# parameterized existence check) for values beyond the cached set. The LLM
+# prompt never sees this full list — ontotek_agent.py prunes it per question.
+MAX_ALLOWED_VALUES = int(os.environ.get("ONTOTEK_MAX_ALLOWED_VALUES", "10000"))
+
 GLOSSARY_NAME = "OntoTekSemantics"
 
 # OpenMetadata SERVICE name (the first segment of a table's
@@ -67,7 +74,8 @@ GLOSSARY_NAME = "OntoTekSemantics"
 # vocabulary fact comes from tags/glossary/custom-properties above.
 SOURCES = {
     "mltek_alpha": PG_URI,  # alpha lives in the same `mltek` Postgres database as ontotek
-    "novatek": os.environ["NOVATEK_READ_ONLY_URI"],  # separate database, same local cluster
+    # Movies domain: tamashavibe's normalized title tables (separate database, same local cluster)
+    "tamashavibe": os.environ["TAMASHAVIBE_READ_ONLY_URI"],
 }
 
 
@@ -127,14 +135,16 @@ def fetch_tagged_columns():
                 if term_id.startswith("DIM_"):
                     is_array = col.get("dataType") == "JSON"
                     is_free_text = col.get("dataType") == "TEXT"
-                    dim_anchors[term_id] = (fqn, col["name"], domain, is_array, is_free_text)
+                    dim_anchors[term_id] = (fqn, col["name"], domain, is_array, is_free_text,
+                                            col.get("description") or "")
                 elif term_id.startswith("METRIC_"):
                     aggregation = (col.get("extension") or {}).get("ontotekAggregation")
                     if aggregation is None:
                         print(f"  WARNING: {fqn}.{col['name']} tagged {term_id} but has no "
                               f"ontotekAggregation custom property set, skipping")
                         continue
-                    metric_anchors[term_id] = (fqn, col["name"], aggregation, domain)
+                    metric_anchors[term_id] = (fqn, col["name"], aggregation, domain,
+                                               col.get("description") or "")
     return dim_anchors, metric_anchors
 
 
@@ -172,16 +182,36 @@ def fetch_glossary_terms():
             for rel in term.get("relatedTerms", [])
             if rel["term"]["fullyQualifiedName"].startswith(prefix)
         ]
-        raw[term_id] = (term.get("displayName", term_id), term.get("synonyms", []), raw_relations)
+        raw[term_id] = (term.get("displayName", term_id), term.get("synonyms", []), raw_relations,
+                        term.get("description") or "")
 
     result = {}
-    for term_id, (name, synonyms, raw_relations) in raw.items():
+    for term_id, (name, raw_synonyms, raw_relations, description) in raw.items():
+        synonyms, value_aliases = _split_value_aliases(raw_synonyms)
         relations = {}
         for rel_type, other_id in raw_relations:
             other_name = raw.get(other_id, (other_id,))[0]
             relations.setdefault(rel_type, []).append({"id": other_id, "name": other_name})
-        result[term_id] = {"name": name, "synonyms": synonyms, "relations": relations}
+        result[term_id] = {"name": name, "synonyms": synonyms, "value_aliases": value_aliases,
+                           "relations": relations,
+                           "description": description}
     return result
+
+
+def _split_value_aliases(synonyms):
+    """A glossary synonym written "alias=Allowed Value" (e.g.
+    "sci-fi=Science-Fiction", "love=Romance") is a VALUE alias for a DIM_*
+    term — how a user's word maps onto one allowed value — not a synonym for
+    the term itself. Authored in OpenMetadata like any other synonym (no
+    local file), split out here. Returns (plain synonyms, {alias: value})."""
+    plain, aliases = [], {}
+    for syn in synonyms or []:
+        alias, sep, value = syn.partition("=")
+        if sep and alias.strip() and value.strip():
+            aliases[alias.strip()] = value.strip()
+        else:
+            plain.append(syn)
+    return plain, aliases
 
 
 def broader_chain(term_id, glossary_terms):
@@ -226,7 +256,7 @@ def _pascal(column_name):
     return member[0].upper() + member[1:]
 
 
-def fetch_distinct_values(cur, schema, table, column, limit=50):
+def fetch_distinct_values(cur, schema, table, column, limit=MAX_ALLOWED_VALUES):
     # Stringified uniformly: server.py's filter-value check (`val in
     # allowed_values`) always compares against a JSON string from the LLM, so
     # a boolean column (e.g. goldencross) returning Python True/False here
@@ -236,7 +266,7 @@ def fetch_distinct_values(cur, schema, table, column, limit=50):
     return [str(row[0]) for row in cur.fetchall()]
 
 
-def fetch_distinct_array_values(cur, schema, table, column, limit=50):
+def fetch_distinct_array_values(cur, schema, table, column, limit=MAX_ALLOWED_VALUES):
     """Like fetch_distinct_values, but for a JSON array column (e.g. a
     movie's `genres`: ["Action", "Sci-Fi"]) — DISTINCT on the raw column
     would return whole arrays, never an individual value a filter could ever
@@ -249,6 +279,32 @@ def fetch_distinct_array_values(cur, schema, table, column, limit=50):
     return [str(row[0]) for row in cur.fetchall()]
 
 
+def value_exists(service, schema, table, column, value, is_array=False):
+    """Parameterized existence check for one category value — used by
+    server.py only for a values_truncated dimension whose cached allowlist
+    (MAX_ALLOWED_VALUES) doesn't contain the value. schema/table/column come
+    from OpenMetadata-tagged anchors, never from user input; `value` is
+    always bound as a parameter."""
+    if is_array:
+        query = (f"SELECT 1 FROM {schema}.{table} WHERE {column} ? %s LIMIT 1")
+    else:
+        query = f"SELECT 1 FROM {schema}.{table} WHERE {column}::text = %s LIMIT 1"
+    conn = psycopg2.connect(SOURCES[service])
+    try:
+        conn.set_session(readonly=True, autocommit=True)
+        with conn.cursor() as cur:
+            cur.execute(query, (value,))
+            return cur.fetchone() is not None
+    finally:
+        conn.close()
+
+
+def _description(term, column_description):
+    """Glossary term description first (curated business meaning), falling
+    back to the column's own catalog description."""
+    return (term.get("description") or column_description or "").strip()
+
+
 def _parse_table_fqn(fqn):
     """service.database.schema.table -> (service, schema, table)."""
     service, _database, schema, table = fqn.split(".")
@@ -257,7 +313,7 @@ def _parse_table_fqn(fqn):
 
 def build_dimensions(dim_anchors, glossary_terms, cursors):
     dimensions = {}
-    for dim_id, (table_fqn, column_name, domain, is_array, is_free_text) in dim_anchors.items():
+    for dim_id, (table_fqn, column_name, domain, is_array, is_free_text, col_desc) in dim_anchors.items():
         service, schema, table_name = _parse_table_fqn(table_fqn)
         term = glossary_terms.get(dim_id, {})
         # A free-text column (e.g. a movie description) has one near-unique
@@ -269,6 +325,7 @@ def build_dimensions(dim_anchors, glossary_terms, cursors):
         else:
             fetch = fetch_distinct_array_values if is_array else fetch_distinct_values
             allowed_values = fetch(cursors[service], schema, table_name, column_name)
+        values_truncated = len(allowed_values) >= MAX_ALLOWED_VALUES
 
         relations = dict(term.get("relations", {}))
         chain = broader_chain(dim_id, glossary_terms)
@@ -278,6 +335,13 @@ def build_dimensions(dim_anchors, glossary_terms, cursors):
         dimensions[dim_id] = {
             "name": term.get("name", dim_id.lower().replace("_", " ")),
             "synonyms": term.get("synonyms", []),
+            # Only aliases pointing at a real value survive (a typo in
+            # OpenMetadata must not create a value the column doesn't have).
+            "value_aliases": {
+                a: v for a, v in term.get("value_aliases", {}).items()
+                if v in allowed_values or values_truncated
+            },
+            "description": _description(term, col_desc),
             "domain": domain,
             # True for a JSON array column (e.g. genres) whose Cube dimension
             # is really the array serialized to text — server.py's filter
@@ -288,9 +352,15 @@ def build_dimensions(dim_anchors, glossary_terms, cursors):
             # True for a free-text column: shown in results but rejected as a
             # filter field (server.py) and listed without values in the prompt.
             "display_only": is_free_text,
+            "service": service,
+            "schema": schema,
             "table": table_name,
             "column": column_name,
             "allowed_values": allowed_values,
+            # Cached-list size, and whether the real column has more distinct
+            # values than were cached (see MAX_ALLOWED_VALUES / value_exists).
+            "cardinality": len(allowed_values),
+            "values_truncated": values_truncated,
             "cube_dimension": f"{to_cube_name(table_name)}.{to_cube_member(column_name)}",
             "relations": relations,
         }
@@ -299,7 +369,7 @@ def build_dimensions(dim_anchors, glossary_terms, cursors):
 
 def build_metrics(metric_anchors, glossary_terms):
     metrics = {}
-    for metric_id, (table_fqn, column_name, aggregation, domain) in metric_anchors.items():
+    for metric_id, (table_fqn, column_name, aggregation, domain, col_desc) in metric_anchors.items():
         _service, _schema, table_name = _parse_table_fqn(table_fqn)
         term = glossary_terms.get(metric_id, {})
         measure_name = aggregation + _pascal(column_name)  # e.g. "avg"+"Rsi", "countDistinct"+"Symbol"
@@ -316,6 +386,7 @@ def build_metrics(metric_anchors, glossary_terms):
         metrics[metric_id] = {
             "name": term.get("name", metric_id.lower().replace("_", " ")),
             "synonyms": term.get("synonyms", []),
+            "description": _description(term, col_desc),
             "domain": domain,
             "formula": sql_formula,
             "table": table_name,

@@ -1,8 +1,12 @@
+import hashlib
+import logging
 import os
 import json
 import re
 import sys
+import threading
 import time
+from collections import defaultdict
 import requests
 import jwt
 from dotenv import load_dotenv
@@ -16,7 +20,7 @@ _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
-from loader.ontology_loader import build_ontology
+from loader.ontology_loader import build_ontology, value_exists
 
 load_dotenv(os.path.join(_PROJECT_ROOT, ".env"))
 
@@ -49,21 +53,154 @@ def _normalize_category_value(v):
     return _CATEGORY_PREFIX_RE.sub("", v).strip().casefold()
 
 
-def _resolve_category_value(val, allowed_values):
-    """Returns the canonical allowed value matching `val`, or None."""
+def _resolve_category_value(val, allowed_values, value_aliases=None):
+    """Returns the canonical allowed value matching `val`, or None. Exact,
+    then prefix/case-insensitive, then an OpenMetadata-authored value alias
+    (e.g. "sci-fi" -> "Science-Fiction"; see ontology_loader._split_value_aliases)."""
     if val in allowed_values:
         return val
     normalized = _normalize_category_value(val)
     matches = [av for av in allowed_values if _normalize_category_value(av) == normalized]
-    return matches[0] if len(matches) == 1 else None
+    if len(matches) == 1:
+        return matches[0]
+    for alias, target in (value_aliases or {}).items():
+        if _normalize_category_value(alias) == normalized:
+            return target
+    return None
 
 CUBE_API_URL = os.environ.get("CUBE_API_URL", "http://localhost:4000/cubejs-api/v1")
 CUBE_API_SECRET = os.environ.get("CUBEJS_API_SECRET")
 
-# Built live from OpenMetadata + Postgres at process startup — no generated
-# file on disk. See loader/ontology_loader.py for why (scales with vocabulary size,
-# not catalog size) and how (targeted per-table fetches, no full schema scan).
-ONTOLOGY_CACHE = build_ontology()
+log = logging.getLogger("ontotek")
+
+ONTOLOGY_TTL_SECONDS = float(os.environ.get("ONTOLOGY_TTL_SECONDS", "300"))
+
+_WORD_RE = re.compile(r"[a-z0-9]+")
+
+
+def tokenize(text):
+    return set(_WORD_RE.findall(str(text).lower()))
+
+
+def _term_tokens(term_id, meta):
+    """Words a question might use to name this term: id words (minus the
+    DIM_/METRIC_ prefix), display name, synonyms, description, relation names."""
+    words = set(term_id.lower().split("_")[1:])
+    words |= tokenize(meta.get("name", ""))
+    for syn in meta.get("synonyms", []):
+        words |= tokenize(syn)
+    for alias in meta.get("value_aliases", {}):
+        words |= tokenize(alias)
+    words |= tokenize(meta.get("description", ""))
+    for rel_type, targets in meta.get("relations", {}).items():
+        if rel_type == "broader_chain":
+            continue
+        for t in targets:
+            words |= tokenize(t.get("name", ""))
+    return words
+
+
+def _build_snapshot(raw):
+    """Immutable per-load snapshot: the raw ontology plus every derived index
+    the agent needs, computed once here so a request only does lookups."""
+    metrics = raw.get("metrics", {})
+    dimensions = raw.get("dimensions", {})
+    version = hashlib.sha256(
+        json.dumps({"metrics": metrics, "dimensions": dimensions}, sort_keys=True, default=str).encode()
+    ).hexdigest()[:12]
+
+    domain_vocab = defaultdict(set)
+    term_tokens = {}
+    member_to_term = {}
+    for section in ("metrics", "dimensions"):
+        for term_id, meta in raw.get(section, {}).items():
+            toks = _term_tokens(term_id, meta)
+            term_tokens[term_id] = frozenset(toks)
+            if meta.get("domain"):
+                domain_vocab[meta["domain"]] |= toks | tokenize(meta["domain"])
+            for key in ("cube_measure", "cube_dimension"):
+                if meta.get(key):
+                    member_to_term.setdefault(meta[key], term_id)
+
+    # normalized value -> {dim_id: canonical value}, for spotting a category
+    # value named in the question (e.g. "large cap" -> DIM_MARKET_CAP).
+    value_index = defaultdict(dict)
+    for dim_id, meta in dimensions.items():
+        for v in meta.get("allowed_values", []):
+            value_index[_normalize_category_value(str(v))][dim_id] = v
+        for alias, v in meta.get("value_aliases", {}).items():
+            value_index[_normalize_category_value(alias)].setdefault(dim_id, v)
+
+    return {
+        "version": version,
+        "loaded_at": time.time(),
+        "metrics": metrics,
+        "dimensions": dimensions,
+        "domain_vocab": {d: frozenset(w) for d, w in domain_vocab.items()},
+        "term_tokens": term_tokens,
+        "member_to_term": member_to_term,
+        "value_index": dict(value_index),
+    }
+
+
+class OntologyStore:
+    """Holds the current ontology snapshot and swaps it atomically on reload.
+
+    Built live from OpenMetadata + Postgres (see loader/ontology_loader.py) —
+    first at startup (fail fast on misconfiguration), then lazily whenever the
+    snapshot is older than ONTOLOGY_TTL_SECONDS, or on demand via refresh().
+    A failed reload logs and keeps the last good snapshot. All expensive work
+    (fetch + index build) happens outside the lock; the lock only guards the
+    pointer swap and the "one reload at a time" flag."""
+
+    def __init__(self, loader=build_ontology, ttl=ONTOLOGY_TTL_SECONDS):
+        self._loader = loader
+        self._ttl = ttl
+        self._lock = threading.Lock()
+        self._reloading = False
+        self._snapshot = _build_snapshot(self._loader())
+
+    def get(self):
+        snap = self._snapshot
+        if self._ttl > 0 and time.time() - snap["loaded_at"] > self._ttl:
+            self.refresh(raise_errors=False)
+            snap = self._snapshot
+        return snap
+
+    def refresh(self, raise_errors=True):
+        with self._lock:
+            if self._reloading:
+                return self._snapshot  # another thread is already reloading
+            self._reloading = True
+        try:
+            new = _build_snapshot(self._loader())
+            with self._lock:
+                self._snapshot = new
+            return new
+        except Exception:
+            log.exception("Ontology reload failed; keeping snapshot %s", self._snapshot["version"])
+            if raise_errors:
+                raise
+            # Push loaded_at forward so a failing backend isn't hammered on every request.
+            with self._lock:
+                self._snapshot = {**self._snapshot, "loaded_at": time.time()}
+            return self._snapshot
+        finally:
+            with self._lock:
+                self._reloading = False
+
+
+_STORE = OntologyStore()
+
+
+def get_ontology():
+    """Current snapshot: {"version", "loaded_at", "metrics", "dimensions", ...indexes}.
+    Read it once per request and use that one reference throughout."""
+    return _STORE.get()
+
+
+def refresh_ontology():
+    return _STORE.refresh()
 
 
 def _cube_headers():
@@ -82,7 +219,38 @@ def get_ontotek_ontology() -> str:
     Returns the mandatory semantic context and constraints for building intents.
     The LLM must query this first to match user phrases to correct Semantic IDs.
     """
-    return json.dumps(ONTOLOGY_CACHE, indent=2)
+    onto = get_ontology()
+    return json.dumps(
+        {"version": onto["version"], "metrics": onto["metrics"], "dimensions": onto["dimensions"]},
+        indent=2,
+    )
+
+
+@mcp.tool()
+def reload_ontology() -> str:
+    """Re-reads the vocabulary from OpenMetadata + Postgres without a restart
+    (new tags, glossary names/synonyms/descriptions, allowed values)."""
+    onto = refresh_ontology()
+    return json.dumps({
+        "version": onto["version"],
+        "metrics": len(onto["metrics"]),
+        "dimensions": len(onto["dimensions"]),
+    })
+
+
+def _resolve_or_lookup(val, meta):
+    """In-memory allowlist first; for a dimension whose distinct values
+    exceeded the cached cap, a parameterized existence check against the
+    source column before rejecting."""
+    resolved = _resolve_category_value(val, meta["allowed_values"], meta.get("value_aliases"))
+    if resolved is None and meta.get("values_truncated"):
+        try:
+            if value_exists(meta["service"], meta["schema"], meta["table"], meta["column"],
+                            val, is_array=meta.get("multi_value", False)):
+                resolved = val
+        except Exception:
+            log.exception("value_exists lookup failed for %s", meta.get("column"))
+    return resolved
 
 
 @mcp.tool()
@@ -101,6 +269,9 @@ def compile_and_execute_intent(intent_json: str) -> str:
     }
     """
     try:
+        onto = get_ontology()
+        metrics_meta = onto["metrics"]
+        dims_meta = onto["dimensions"]
         payload = json.loads(intent_json)
 
         cube_measures = []
@@ -109,14 +280,14 @@ def compile_and_execute_intent(intent_json: str) -> str:
 
         # 1. Resolve Metrics -> Cube measures
         for metric_id in payload.get("metrics", []):
-            if metric_id in ONTOLOGY_CACHE["metrics"]:
-                meta = ONTOLOGY_CACHE["metrics"][metric_id]
+            if metric_id in metrics_meta:
+                meta = metrics_meta[metric_id]
                 cube_measures.append(meta["cube_measure"])
 
         # 2. Resolve Dimensions -> Cube dimensions
         for dim_id in payload.get("dimensions", []):
-            if dim_id in ONTOLOGY_CACHE["dimensions"]:
-                meta = ONTOLOGY_CACHE["dimensions"][dim_id]
+            if dim_id in dims_meta:
+                meta = dims_meta[dim_id]
                 cube_dimensions.append(meta["cube_dimension"])
 
         # 3. Resolve Filters with Strict Enum Matching (Anti-Injection Protection)
@@ -135,8 +306,8 @@ def compile_and_execute_intent(intent_json: str) -> str:
             val = filter_item["value"]
             operator = filter_item.get("operator", "equals")
 
-            if dim_id in ONTOLOGY_CACHE["dimensions"]:
-                meta = ONTOLOGY_CACHE["dimensions"][dim_id]
+            if dim_id in dims_meta:
+                meta = dims_meta[dim_id]
                 if meta.get("display_only"):
                     return (
                         f"OntoTek Error: '{dim_id}' is free text — it can be shown in "
@@ -147,7 +318,7 @@ def compile_and_execute_intent(intent_json: str) -> str:
                         f"OntoTek Error: '{dim_id}' is a category — only the 'equals' "
                         f"operator is supported, not '{operator}'."
                     )
-                resolved_val = _resolve_category_value(val, meta["allowed_values"])
+                resolved_val = _resolve_or_lookup(val, meta)
                 if resolved_val is None:
                     return f"OntoTek Error: Access denied for unmapped category filter value: '{val}'"
                 # A multi_value dimension (e.g. a movie's genres) is really a
@@ -163,8 +334,8 @@ def compile_and_execute_intent(intent_json: str) -> str:
                     "values": [resolved_val],
                 })
 
-            elif dim_id in ONTOLOGY_CACHE["metrics"]:
-                meta = ONTOLOGY_CACHE["metrics"][dim_id]
+            elif dim_id in metrics_meta:
+                meta = metrics_meta[dim_id]
                 if operator not in NUMERIC_FILTER_OPERATORS:
                     return (
                         f"OntoTek Error: '{dim_id}' is numeric — unsupported filter "

@@ -86,11 +86,18 @@ under the `OntoTekSemantics` glossary with an OpenMetadata Domain
   `mltek` Postgres database. Read through the least-privilege
   `ontotek_reader` role (`POSTGRES_READ_ONLY_URI` in `.env`), scoped to
   `alpha` only — `mltek`'s other schemas are never touched.
-- **Movies** — `movie_trends`, in its own separate `novatek` Postgres
-  database (same local cluster, different physical database). Read through
-  its own least-privilege `novatek_reader` role (`NOVATEK_READ_ONLY_URI` in
-  `.env`) and Cube's own second datasource (`CUBEJS_DS_NOVATEK_*` in
-  `docker-compose.yml`).
+- **Movies** — three normalized tables in the separate `tamashavibe`
+  Postgres database (same local cluster, different physical database):
+  - `tamasha_title_mstr`: one row per movie or show (title, kind, year);
+  - `tamasha_title_global`: per-title attributes (genres, ratings,
+    description, language, female lead);
+  - `tamasha_title_local`: one row per title × country × screen type
+    (box office, trend, age rating, theater/streaming status).
+
+  Both `global` and `local` have foreign keys to `mstr`. Read through the
+  least-privilege `tamashavibe_reader` role (`SELECT` on those three tables
+  only; `TAMASHAVIBE_READ_ONLY_URI` in `.env`) and Cube's own `tamashavibe`
+  datasource (`CUBEJS_DS_TAMASHAVIBE_*` in `docker-compose.yml`).
 
 ## Setup, in order
 
@@ -110,22 +117,31 @@ has no local file at all — see "Where the vocabulary actually lives" below.
    Creates `ontotek_reader`; grant it `SELECT` on `alpha`, then put
    `$READER_PW` into `.env` as part of `POSTGRES_READ_ONLY_URI`.
 
-   Create `novatek_reader` the same way, scoped to the separate `novatek`
-   database, and put its password into `.env` as `NOVATEK_READER_PASSWORD`
-   plus `NOVATEK_READ_ONLY_URI` (see `.env.example`).
+   Create `tamashavibe_reader` in the separate `tamashavibe` database, with
+   `SELECT` on `tamasha_title_mstr`, `tamasha_title_global` and
+   `tamasha_title_local` only:
+   ```sql
+   CREATE ROLE tamashavibe_reader LOGIN PASSWORD '...';
+   GRANT CONNECT ON DATABASE tamashavibe TO tamashavibe_reader;
+   GRANT USAGE ON SCHEMA public TO tamashavibe_reader;
+   GRANT SELECT ON public.tamasha_title_mstr, public.tamasha_title_global,
+                   public.tamasha_title_local TO tamashavibe_reader;
+   ```
+   Put its password into `.env` as `TAMASHAVIBE_READER_PASSWORD` plus
+   `TAMASHAVIBE_READ_ONLY_URI` (see `.env.example`).
 
 2. **Bring up the stack** — one [docker-compose.yml](docker-compose.yml) at
    the project root for everything: OpenMetadata (a dedicated Postgres
    container for its own metadata store, Elasticsearch, the OM server, an
    Airflow-based ingestion container; ~4-6GB RAM, a few minutes to start)
    *and* Cube (the query compiler). It auto-loads `.env` from this same
-   directory, so `ONTOTEK_READER_PASSWORD`, `NOVATEK_READER_PASSWORD`, and
+   directory, so `ONTOTEK_READER_PASSWORD`, `TAMASHAVIBE_READER_PASSWORD`, and
    `CUBEJS_API_SECRET` all need to be set there first (see `.env.example`).
 
    OpenMetadata's own backend Postgres (`openmetadata_postgresql`
    container, image `docker.getcollate.io/openmetadata/postgresql:2.0.2`)
    is a **separate Postgres server**, unrelated to the native `mltek`/
-   `novatek` Postgres instances the rest of this project targets — it holds
+   `tamashavibe` Postgres instances the rest of this project targets — it holds
    `openmetadata_db` and `airflow_db`, exists only inside the Docker network
    (no host port published, avoiding a `:5432` collision with the native
    Postgres), and is disposable: rebuilding it from scratch just means
@@ -140,14 +156,17 @@ has no local file at all — see "Where the vocabulary actually lives" below.
    [loader/openmetadata/VERSION.md](loader/openmetadata/VERSION.md). Cube runs with
    `CUBEJS_DEV_MODE=true` (auth disabled) — see
    [loader/cube/VERSION.md](loader/cube/VERSION.md) before exposing it beyond localhost.
-   Both cubes (`VStockFeatures`, `MovieTrends`) are **dynamically generated
+   All cubes (`VStockFeatures`, `TamashaTitleMstr`, `TamashaTitleGlobal`,
+   `TamashaTitleLocal`) are **dynamically generated
    at Cube's own startup**, live from OpenMetadata — see
    [loader/cube/model/globals.py](loader/cube/model/globals.py) for how and
    why. `sql_table`, dimensions, and straightforward FK joins are
-   auto-derived from column metadata; anything not derivable that way (e.g.
-   `MovieTrends.genres`, a JSON array cast to text so it's filterable) is
+   auto-derived from column metadata; anything not derivable that way is
    hand-curated in
    [loader/cube/model/cube_overlays.json](loader/cube/model/cube_overlays.json).
+   Examples are `TamashaTitleGlobal.genres` (a JSON array cast to text so it
+   can be filtered) and the reverse `mstr` → `global`/`local` joins (so any
+   of the three tables can be a query's root).
 
    Get the ingestion-bot's JWT (used by all the tooling below) and put it in
    `.env` as `OPENMETADATA_JWT_TOKEN`:
@@ -162,7 +181,7 @@ has no local file at all — see "Where the vocabulary actually lives" below.
      -H "Authorization: Bearer $ADMIN_TOKEN" | python3 -c "import json,sys;print(json.load(sys.stdin)['config']['JWTToken'])"
    ```
 
-3. **Ingest `alpha` and `novatek`** into OpenMetadata. Runs inside the
+3. **Ingest `alpha` and `tamashavibe`** into OpenMetadata. Runs inside the
    `ingestion` container (it already ships the `metadata` CLI + Postgres
    connector — no separate venv needed):
    ```bash
@@ -171,14 +190,16 @@ has no local file at all — see "Where the vocabulary actually lives" below.
    docker compose cp loader/openmetadata/alpha_ingestion.rendered.yaml ingestion:/tmp/alpha_ingestion.yaml
    docker compose exec ingestion metadata ingest -c /tmp/alpha_ingestion.yaml
 
-   ./loader/openmetadata/render_novatek_ingestion_yaml.sh
-   docker compose cp loader/openmetadata/novatek_ingestion.rendered.yaml ingestion:/tmp/novatek_ingestion.yaml
-   docker compose exec ingestion metadata ingest -c /tmp/novatek_ingestion.yaml
+   ./loader/openmetadata/render_tamashavibe_ingestion_yaml.sh
+   docker compose cp loader/openmetadata/tamashavibe_ingestion.rendered.yaml ingestion:/tmp/tamashavibe_ingestion.yaml
+   docker compose exec ingestion metadata ingest -c /tmp/tamashavibe_ingestion.yaml
    ```
    Both are required, not optional — `server.py`'s live ontology build
    reads both catalogs on every startup. Verify in the UI: Explore →
    Databases shows `mltek_alpha` → `mltek` → `alpha` → `v_stock_features`,
-   and `novatek` → `novatek` → `public` → `movie_trends`.
+   and `tamashavibe` → `tamashavibe` → `public` → `tamasha_title_mstr` /
+   `_global` / `_local`. Assign the three `tamasha_title_*` tables to the
+   `Movies` Domain; `server.py` takes each term's domain from its table.
 
 4. **Tag the vocabulary** — there's no seed file to run; each DIM_*/METRIC_*
    is a glossary term + a tag on its column (+ an `ontotekAggregation`
@@ -211,7 +232,7 @@ Three UIs, once the stack is up (step 2) and the server's running (step 5):
 | UI | URL | Login | What it's for |
 |---|---|---|---|
 | OpenMetadata | http://localhost:8585 | `admin@open-metadata.org` / `admin` | Browse the catalog (Explore → Databases), the `OntoTekSemantics` glossary, lineage. `loader/ontology_loader.py` reads this live on every `server.py` startup. |
-| Cube Playground | http://localhost:4000 | none (dev mode, auth disabled) | Build/run queries against `VStockFeatures` and `MovieTrends` directly — measures, dimensions, generated SQL, and the security-context/data-source picker. Useful for checking a cube in isolation, outside the agent's fixed vocabulary. |
+| Cube Playground | http://localhost:4000 | none (dev mode, auth disabled) | Build/run queries against `VStockFeatures` and the `TamashaTitle*` cubes directly — measures, dimensions, generated SQL, and the security-context/data-source picker. Useful for checking a cube in isolation, outside the agent's fixed vocabulary. |
 | OntoTek agent tester | http://localhost:8765 | none (local only) | `python3 app/ontotek_ui.py` — ask a question in plain English and see the local LLM's generated intent JSON plus the Cube result, or switch to "Manual / advanced mode" to hand-build an intent JSON directly against `compile_and_execute_intent` (e.g. to test the enum-rejection path with an invalid filter value). Needs Ollama running locally with `qwen2.5-coder:3b` pulled (`ollama pull qwen2.5-coder:3b`). |
 
 ```bash
@@ -254,11 +275,71 @@ not derivable from a (column, aggregation) pair — non-FK joins, excluded
 columns, and a multi-column or conditional metric formula that doesn't fit
 that shape.
 
+### Value aliases and default filters
+
+A synonym written as `alias=Allowed Value` on a `DIM_*` glossary term is a
+**value alias**, not a synonym for the term. It maps a user's word onto one
+of that dimension's allowed values. Examples on the Movies domain:
+
+```bash
+python loader/openmetadata/tag_vocabulary.py --schema-fqn tamashavibe.tamashavibe.public \
+    --table tamasha_title_global --column genres --term DIM_GENRE --name genre \
+    --synonyms "genre,category,sci-fi=Science-Fiction,love=Romance"
+```
+
+Value aliases are used in three places:
+
+- **The server's value check.** "Sci-Fi" is accepted as `Science-Fiction`.
+  A small typo tolerance in the agent also maps "Scific" there.
+- **The prompt's value hints.** Only the alias's target is shown, without
+  look-alikes such as "Sci-Fi & Fantasy".
+- **Default filters.** If a question names exactly one value of a dimension
+  through its aliases, and the model added no filter on that dimension, the
+  filter is added. For example, `movies=movie` on `DIM_TITLE_KIND` turns
+  "Sci-Fi movies" into `kind = movie`. Naming two values ("shows vs
+  movies") adds nothing.
+
+An alias whose target isn't a real value of the column is ignored.
+
+## Refreshing the vocabulary and scaling it
+
+The ontology is a snapshot that can be swapped while the app runs, not
+something fixed at import time. Changes you make in OpenMetadata (new tags,
+glossary names, synonyms, descriptions) take effect without a restart in
+any of these ways:
+
+- automatically, once the snapshot is older than `ONTOLOGY_TTL_SECONDS`
+  (default 300; `0` turns this off);
+- through the **Reload from OpenMetadata** button in the test UI
+  (`POST /api/ontology/refresh`);
+- through the `reload_ontology` MCP tool.
+
+If a reload fails, the last good snapshot keeps serving.
+
+Each question sees only a scored slice of the vocabulary. The terms are
+scored by how well their ids, names, synonyms and descriptions overlap the
+question, and by any category values the question names. That same slice
+builds both the system prompt and the JSON-schema `Literal` enums that
+Ollama compiles into a grammar. As a result, neither one grows with the size
+of the catalog. The prompt also includes each term's business name, synonyms
+and description. The answer writer receives the business names of the
+result's columns.
+
+| Env var | Default | Effect |
+|---|---|---|
+| `ONTOTEK_MAX_CANDIDATES` | 30 | Most metrics (and, separately, dimensions) a question can see. A domain at or under this size is passed through whole. |
+| `ONTOTEK_PROMPT_VALUES_CAP` | 20 | A dimension with more values than this lists only the values matching the question. |
+| `ONTOTEK_PROMPT_TOKEN_BUDGET` | 5000 | Approximate token limit for the system prompt. Above it, the lowest-scored candidates are dropped from both the prompt and the schema. |
+| `ONTOTEK_MAX_ALLOWED_VALUES` | 10000 | Distinct values cached per dimension. For a column with more, a value outside the cache is checked with a parameterized query against the column before it is rejected. |
+| `OLLAMA_NUM_CTX` | 8192 | Context window shared by the intent and synthesis calls. |
+
+Offline tests (no services needed): `pytest tests`.
+
 ## Design note: why `allowed_values` bypasses OpenMetadata's profiler
 
 `loader/ontology_loader.py` queries Postgres directly (`SELECT DISTINCT ...`) for
 dimension enum values instead of using OpenMetadata's data-profiler API. This
 is deliberate: the profiler API's current shape wasn't verified against this
 OpenMetadata release, while querying the already-trusted `ontotek_reader`/
-`novatek_reader` read-only connections is simpler and just as correct at this
+`tamashavibe_reader` read-only connections is simpler and just as correct at this
 demo's scale.

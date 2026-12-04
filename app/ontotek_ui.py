@@ -9,6 +9,7 @@ Run: python3 test_ui.py
 Then open http://localhost:8765
 """
 import json
+import time
 import traceback
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -16,10 +17,11 @@ import server as ontotek_server
 import ontotek_agent
 
 PORT = 8765
+UI_MAX_VALUES_PER_DIM = 200
 
 
 def render_page():
-    ontology = ontotek_server.ONTOLOGY_CACHE
+    ontology = ontotek_server.get_ontology()
     metrics = ontology.get("metrics", {})
     dimensions = ontology.get("dimensions", {})
 
@@ -45,7 +47,15 @@ def render_page():
 
     filter_options = "\n".join(f'<option value="{did}">{did}</option>' for did in dimensions)
 
-    allowed_values_js = json.dumps({did: d.get("allowed_values", []) for did, d in dimensions.items()})
+    # Capped per dimension: a high-cardinality column would otherwise inline
+    # thousands of values into the page. Anything else is still reachable via
+    # the dropdown's "(type custom ...)" option.
+    allowed_values_js = json.dumps(
+        {did: d.get("allowed_values", [])[:UI_MAX_VALUES_PER_DIM] for did, d in dimensions.items()}
+    )
+    loaded_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ontology["loaded_at"]))
+    snapshot_label = f'{ontology["version"]} (loaded {loaded_at})'
+
 
     return f"""<!doctype html>
 <html>
@@ -76,6 +86,8 @@ def render_page():
 </head>
 <body>
 <h1>OntoTek Agent( Beta )</h1>
+<p style="color:#666; font-size:0.85rem;">Ontology snapshot: <code id="onto-version">{snapshot_label}</code>
+  <button type="button" onclick="refreshOntology()">Reload from OpenMetadata</button></p>
 <p style="color:#666">Ask a business question. Autonomous Semantic Query Agent reads the
 OntoTek ontology (synced from OpenMetadata) and translates it into an intent JSON, which is then
 compiled to a Cube query and executed.</p>
@@ -128,6 +140,16 @@ compiled to a Cube query and executed.</p>
 
 <script>
 const ALLOWED_VALUES = {allowed_values_js};
+
+async function refreshOntology() {{
+  const label = document.getElementById('onto-version');
+  label.textContent = 'reloading...';
+  const resp = await fetch('/api/ontology/refresh', {{method: 'POST'}});
+  const body = await resp.json();
+  if (!resp.ok) {{ label.textContent = 'reload failed (previous snapshot still active)'; return; }}
+  // Reload the page so the manual-mode id/value lists reflect the new snapshot.
+  location.reload();
+}}
 const FILTER_DIMS = document.querySelectorAll('#filters');
 
 function addFilter() {{
@@ -265,12 +287,29 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/":
             self._send(200, render_page())
         elif self.path == "/schema":
-            self._send(200, json.dumps(ontotek_server.ONTOLOGY_CACHE, indent=2), "application/json")
+            onto = ontotek_server.get_ontology()
+            self._send(200, json.dumps({
+                "version": onto["version"],
+                "loaded_at": onto["loaded_at"],
+                "metrics": onto["metrics"],
+                "dimensions": onto["dimensions"],
+            }, indent=2), "application/json")
         else:
             self._send(404, "Not found")
 
     def do_POST(self):
-        if self.path == "/run":
+        if self.path == "/api/ontology/refresh":
+            try:
+                onto = ontotek_server.refresh_ontology()
+                self._send(200, json.dumps({
+                    "version": onto["version"],
+                    "loaded_at": onto["loaded_at"],
+                    "metrics": len(onto["metrics"]),
+                    "dimensions": len(onto["dimensions"]),
+                }), "application/json")
+            except Exception:
+                self._send(500, json.dumps({"error": traceback.format_exc()}), "application/json")
+        elif self.path == "/run":
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length))
             result = ontotek_server.compile_and_execute_intent(body.get("intent_json", "{}"))

@@ -428,22 +428,23 @@ services:
       # schema inside mltek, so it needs its own connection). Cube cubes opt
       # into it via `data_source: sifttek` (see loader/cube/model/cubes/*.yml
       # for the 14 sifttek tables).
-      CUBEJS_DATASOURCES: "default,sifttek,novatek"
+      CUBEJS_DATASOURCES: "default,sifttek,tamashavibe"
       CUBEJS_DS_SIFTTEK_DB_TYPE: postgres
       CUBEJS_DS_SIFTTEK_DB_HOST: host.docker.internal
       CUBEJS_DS_SIFTTEK_DB_PORT: "5432"
       CUBEJS_DS_SIFTTEK_DB_NAME: sifttek
       CUBEJS_DS_SIFTTEK_DB_USER: sifttek_reader
       CUBEJS_DS_SIFTTEK_DB_PASS: ${SIFTTEK_READER_PASSWORD}
-      # Third datasource: novatek's real movie_trends data (separate Postgres
-      # database, same local cluster). Cube's Movietek* cube opts in via
-      # `data_source: novatek` (see loader/cube/model/globals.py SCHEMA_INFO).
-      CUBEJS_DS_NOVATEK_DB_TYPE: postgres
-      CUBEJS_DS_NOVATEK_DB_HOST: host.docker.internal
-      CUBEJS_DS_NOVATEK_DB_PORT: "5432"
-      CUBEJS_DS_NOVATEK_DB_NAME: novatek
-      CUBEJS_DS_NOVATEK_DB_USER: novatek_reader
-      CUBEJS_DS_NOVATEK_DB_PASS: ${NOVATEK_READER_PASSWORD}
+      # Third datasource: tamashavibe's normalized title tables (separate
+      # Postgres database, same local cluster) behind the Movies domain. The
+      # TamashaTitle* cubes opt in via `data_source: tamashavibe` (see
+      # loader/cube/model/globals.py SCHEMA_INFO).
+      CUBEJS_DS_TAMASHAVIBE_DB_TYPE: postgres
+      CUBEJS_DS_TAMASHAVIBE_DB_HOST: host.docker.internal
+      CUBEJS_DS_TAMASHAVIBE_DB_PORT: "5432"
+      CUBEJS_DS_TAMASHAVIBE_DB_NAME: tamashavibe
+      CUBEJS_DS_TAMASHAVIBE_DB_USER: tamashavibe_reader
+      CUBEJS_DS_TAMASHAVIBE_DB_PASS: ${TAMASHAVIBE_READER_PASSWORD}
       CUBEJS_API_SECRET: ${CUBEJS_API_SECRET}
       CUBEJS_DEV_MODE: "true"
       # Used by loader/cube/model/globals.py to dynamically generate the
@@ -473,13 +474,13 @@ services:
       # "localhost" would resolve to this container itself -- same reasoning
       # as the cube service's CUBEJS_OM_INTERNAL_HOST above: OpenMetadata and
       # Cube are reached via their compose network alias, while the native
-      # mltek/novatek/sifttek Postgres and host-local Ollama are reached via
+      # mltek/tamashavibe/sifttek Postgres and host-local Ollama are reached via
       # host.docker.internal, same as CUBEJS_DB_HOST above.
       OPENMETADATA_HOST_PORT: http://openmetadata-server:8585/api
       OPENMETADATA_JWT_TOKEN: ${OPENMETADATA_JWT_TOKEN}
       OPENMETADATA_DB_SERVICE_NAME: ${OPENMETADATA_DB_SERVICE_NAME}
       POSTGRES_READ_ONLY_URI: postgresql://ontotek_reader:${ONTOTEK_READER_PASSWORD}@host.docker.internal:5432/mltek
-      NOVATEK_READ_ONLY_URI: postgresql://novatek_reader:${NOVATEK_READER_PASSWORD}@host.docker.internal:5432/novatek
+      TAMASHAVIBE_READ_ONLY_URI: postgresql://tamashavibe_reader:${TAMASHAVIBE_READER_PASSWORD}@host.docker.internal:5432/tamashavibe
       SIFTTEK_READ_ONLY_URI: postgresql://sifttek_reader:${SIFTTEK_READER_PASSWORD}@host.docker.internal:5432/sifttek
       CUBE_API_URL: http://cube:4000/cubejs-api/v1
       CUBEJS_API_SECRET: ${CUBEJS_API_SECRET}

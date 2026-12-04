@@ -20,254 +20,582 @@ PORT = 8765
 UI_MAX_VALUES_PER_DIM = 200
 
 
+# Example questions per OpenMetadata Domain, each with the term ids it relies
+# on. ui_catalog shows one only while every id still exists in that domain,
+# so an ontology change hides a stale example instead of offering a question
+# that can no longer be answered.
+EXAMPLE_QUESTIONS = {
+    "Movies": [
+        ("How many Sci-Fi movies are there?", ["METRIC_ACTIVE_MOVIES", "DIM_GENRE", "DIM_TITLE_KIND"]),
+        ("List horror movies in theaters in India",
+         ["DIM_MOVIE_TITLE", "DIM_GENRE", "DIM_TITLE_KIND", "DIM_SCREEN_TYPE", "DIM_COUNTRY"]),
+        ("Count movies by genre and language",
+         ["METRIC_ACTIVE_MOVIES", "DIM_GENRE", "DIM_ORIGINAL_LANGUAGE", "DIM_TITLE_KIND"]),
+        ("Average IMDb rating by country for Crime & Thriller shows",
+         ["METRIC_AVG_IMDB_RATING", "DIM_COUNTRY", "DIM_GENRE", "DIM_TITLE_KIND"]),
+    ],
+    "Equities": [
+        ("Average close price by market cap", ["METRIC_AVG_CLOSE_PRICE", "DIM_MARKET_CAP"]),
+        ("List symbols with Large Market Cap", ["DIM_TICKER_SYMBOL", "DIM_MARKET_CAP"]),
+        ("List tickers where beta > 1.5 and alpha < -10",
+         ["DIM_TICKER_SYMBOL", "METRIC_AVG_BETA", "METRIC_AVG_ALPHA"]),
+    ],
+}
+
+
+def ui_catalog(onto):
+    """What the page needs from an ontology snapshot: term names, domains,
+    Cube members (to label result columns), capped value lists, and the
+    example questions still valid for it. Sent with the page and again by
+    /api/ontology/refresh, so a reload updates the page without a refresh."""
+    terms = {}
+    for kind, section, member_key in (("metric", "metrics", "cube_measure"),
+                                      ("dimension", "dimensions", "cube_dimension")):
+        for tid, meta in onto.get(section, {}).items():
+            term = {"kind": kind, "name": meta.get("name") or tid,
+                    "domain": meta.get("domain"), "member": meta.get(member_key)}
+            if kind == "metric":
+                term["column_member"] = meta.get("cube_dimension")
+            else:
+                # Capped: a high-cardinality column would otherwise inline
+                # thousands of values into the page; others can still be typed.
+                values = meta.get("allowed_values", [])
+                term["values"] = [str(v) for v in values[:UI_MAX_VALUES_PER_DIM]]
+                term["values_truncated"] = bool(meta.get("values_truncated")) or len(values) > UI_MAX_VALUES_PER_DIM
+                term["display_only"] = bool(meta.get("display_only"))
+            terms[tid] = term
+    domains = sorted({t["domain"] for t in terms.values() if t["domain"]})
+    examples = {
+        d: [q for q, ids in EXAMPLE_QUESTIONS.get(d, ()) if all(terms.get(i, {}).get("domain") == d for i in ids)]
+        for d in domains
+    }
+    loaded = time.localtime(onto["loaded_at"])
+    return {
+        "version": onto["version"],
+        "loaded_label": time.strftime("%Y-%m-%d", loaded),
+        "loaded_full": time.strftime("%Y-%m-%d %H:%M:%S", loaded),
+        "domains": domains,
+        "terms": terms,
+        "examples": examples,
+    }
+
+
+def _catalog_json(onto):
+    # "</" escaped so a value containing "</script>" can't end the script block.
+    return json.dumps(ui_catalog(onto), ensure_ascii=False).replace("</", "<\\/")
+
+
 def render_page():
-    ontology = ontotek_server.get_ontology()
-    metrics = ontology.get("metrics", {})
-    dimensions = ontology.get("dimensions", {})
-
-    domains = sorted({
-        meta.get("domain")
-        for meta in list(metrics.values()) + list(dimensions.values())
-        if meta.get("domain")
-    })
-    domain_options = '<option value="">Auto-detect</option>' + "".join(
-        f'<option value="{d}">{d}</option>' for d in domains
-    )
-
-    metric_checks = "\n".join(
-        f'<label class="row"><input type="checkbox" name="metric" value="{mid}"> '
-        f'<code>{mid}</code> <span class="dim">&rarr; {m.get("cube_measure", "")}</span></label>'
-        for mid, m in metrics.items()
-    )
-    dim_checks = "\n".join(
-        f'<label class="row"><input type="checkbox" name="dimension" value="{did}"> '
-        f'<code>{did}</code> <span class="dim">&rarr; {d.get("cube_dimension", "")}</span></label>'
-        for did, d in dimensions.items()
-    )
-
-    filter_options = "\n".join(f'<option value="{did}">{did}</option>' for did in dimensions)
-
-    # Capped per dimension: a high-cardinality column would otherwise inline
-    # thousands of values into the page. Anything else is still reachable via
-    # the dropdown's "(type custom ...)" option.
-    allowed_values_js = json.dumps(
-        {did: d.get("allowed_values", [])[:UI_MAX_VALUES_PER_DIM] for did, d in dimensions.items()}
-    )
-    loaded_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ontology["loaded_at"]))
-    snapshot_label = f'{ontology["version"]} (loaded {loaded_at})'
+    return PAGE_TEMPLATE.replace("__CATALOG_JSON__", _catalog_json(ontotek_server.get_ontology()))
 
 
-    return f"""<!doctype html>
+# Plain string, not an f-string: the page is built client-side from CATALOG.
+PAGE_TEMPLATE = r"""<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>OntoTek Intent Tester</title>
+<title>OntoTek Agent</title>
 <style>
-  body {{ font-family: -apple-system, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; color: #222; }}
-  h1 {{ font-size: 1.3rem; }}
-  fieldset {{ border: 1px solid #ddd; border-radius: 6px; margin-bottom: 1rem; }}
-  legend {{ font-weight: 600; padding: 0 0.4rem; }}
-  .row {{ display: block; margin: 0.3rem 0; }}
-  .dim {{ color: #888; font-size: 0.85em; }}
-  code {{ background: #f4f4f4; padding: 1px 4px; border-radius: 3px; }}
-  #filters .filter-row {{ display: flex; gap: 0.5rem; margin: 0.3rem 0; align-items: center; }}
-  select, input[type=text], textarea {{ font-family: inherit; padding: 4px; }}
-  button {{ padding: 6px 14px; border-radius: 5px; border: 1px solid #888; background: #f0f0f0; cursor: pointer; }}
-  button:hover {{ background: #e4e4e4; }}
-  textarea {{ width: 100%; box-sizing: border-box; height: 6rem; font-family: monospace; }}
-  pre#result, .step pre {{ background: #111; color: #b7f5b7; padding: 1rem; border-radius: 6px; overflow-x: auto; white-space: pre-wrap; }}
-  .remove {{ cursor: pointer; color: #b33; }}
-  #question {{ width: 100%; box-sizing: border-box; padding: 8px; font-size: 1rem; }}
-  details {{ margin-top: 1.5rem; }}
-  summary {{ cursor: pointer; font-weight: 600; color: #555; }}
-  .step {{ margin: 0.6rem 0; }}
-  .step h4 {{ margin: 0 0 0.2rem 0; font-size: 0.85rem; color: #666; text-transform: uppercase; letter-spacing: 0.03em; }}
+  :root { --accent: #2457c5; --accent-dark: #1d48a6; --border: #e1e4e8; --muted: #6a737d; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; color: #1f2328; background: #f7f8fa; }
+  h1 { font-size: 1.35rem; margin: 0; }
+  h4 { margin: 1rem 0 0.4rem; font-size: 0.8rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  code { background: #f1f3f5; padding: 1px 4px; border-radius: 3px; font-size: 0.85em; }
+  header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap; }
+  .badge { font-size: 0.65rem; font-weight: 700; letter-spacing: 0.06em; color: var(--accent); background: #e8effc; border-radius: 999px; padding: 3px 8px; vertical-align: middle; margin-left: 0.5rem; }
+  .meta { color: var(--muted); font-size: 0.82rem; display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+  .meta a { color: var(--accent); text-decoration: none; }
+  .meta a:hover { text-decoration: underline; }
+  .intro { color: var(--muted); margin: 0.5rem 0 1.2rem; }
+  .card { background: #fff; border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 1px 3px rgba(16, 24, 40, 0.06); padding: 1rem 1.2rem; margin-bottom: 1rem; }
+  button { font: inherit; font-size: 0.9rem; padding: 7px 14px; border-radius: 8px; border: 1px solid #c9ced4; background: #fff; color: #1f2328; cursor: pointer; }
+  button:hover { background: #f3f4f6; }
+  button:disabled { opacity: 0.6; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.primary:hover:not(:disabled) { background: var(--accent-dark); }
+  button.small { padding: 3px 10px; font-size: 0.8rem; }
+  button.link { border: none; background: none; color: #b42318; padding: 2px 6px; font-size: 0.8rem; }
+  select, textarea { font: inherit; border: 1px solid #c9ced4; border-radius: 8px; background: #fff; color: inherit; }
+  select { padding: 5px 8px; font-size: 0.9rem; }
+  select:focus, textarea:focus, button:focus-visible { outline: 2px solid rgba(36, 87, 197, 0.35); outline-offset: 1px; }
+  .ask-row { display: flex; gap: 0.5rem; align-items: flex-start; }
+  #question { flex: 1; resize: none; padding: 9px 12px; font-size: 1rem; line-height: 1.4; min-height: 1.4em; overflow-y: hidden; }
+  .options { margin-top: 0.7rem; color: #444; display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; font-size: 0.9rem; }
+  .hint { color: var(--muted); font-size: 0.78rem; margin-left: auto; }
+  .chip { font-size: 0.8rem; padding: 3px 11px; border-radius: 999px; border: 1px solid #d0d5db; background: #fff; }
+  .chip:hover { background: #f0f4fd; border-color: var(--accent); }
+  .muted { color: var(--muted); }
+  .spinner { display: inline-block; width: 0.8em; height: 0.8em; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin 0.7s linear infinite; vertical-align: -0.1em; margin-right: 0.35em; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .sync { font-size: 0.78rem; font-weight: 600; border-radius: 999px; padding: 2px 9px; }
+  .sync:empty { display: none; }
+  .sync.ok { color: #1a7f37; background: #dafbe1; }
+  .sync.bad { color: #b42318; background: #fde7e7; }
+  .answer { background: #f2f8f3; border-left: 4px solid #2f8f46; padding: 0.8rem 1rem; border-radius: 6px; font-size: 1.05rem; line-height: 1.5; margin-bottom: 0.8rem; }
+  .error { background: #fdf1f1; border-left: 4px solid #c33; padding: 0.8rem 1rem; border-radius: 6px; white-space: pre-wrap; font-size: 0.88rem; margin-bottom: 0.8rem; }
+  .tabs { display: flex; gap: 0.2rem; border-bottom: 1px solid var(--border); margin-bottom: 0.7rem; }
+  .tab { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 6px 12px; color: var(--muted); }
+  .tab:hover { background: none; color: #1f2328; }
+  .tab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+  .toolbar { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.5rem; font-size: 0.85rem; }
+  .toolbar .spacer { flex: 1; }
+  .table-wrap { max-height: 420px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.88rem; }
+  th { position: sticky; top: 0; background: #f6f8fa; text-align: left; font-weight: 600; padding: 6px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  td { padding: 5px 10px; border-bottom: 1px solid #f0f1f3; vertical-align: top; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .code { position: relative; }
+  .code .copy { position: absolute; top: 8px; right: 8px; }
+  .code pre { background: #f6f8fa; border: 1px solid var(--border); border-radius: 8px; padding: 0.9rem; margin: 0; overflow: auto; max-height: 420px; font-size: 0.82rem; }
+  details > summary { cursor: pointer; font-weight: 600; color: #444; margin: 1.5rem 0 0.8rem; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+  .term-list { max-height: 260px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; padding: 0.3rem 0.5rem; }
+  .row { display: block; margin: 0.25rem 0; font-size: 0.88rem; }
+  .row .dim { color: var(--muted); }
+  .filter-row { display: flex; gap: 0.5rem; margin: 0.35rem 0; align-items: center; }
+  #intent { width: 100%; box-sizing: border-box; height: 8rem; font-family: ui-monospace, Menlo, monospace; font-size: 0.85rem; padding: 8px; }
+  .check { font-size: 0.85rem; margin: 0.3rem 0; }
+  .check.ok { color: #1a7f37; }
+  .check.warn { color: #9a6700; }
+  .check.bad { color: #b42318; }
+  #manual-result { margin-top: 1rem; }
 </style>
 </head>
 <body>
-<h1>OntoTek Agent( Beta )</h1>
-<p style="color:#666; font-size:0.85rem;">Ontology snapshot: <code id="onto-version">{snapshot_label}</code>
-  <button type="button" onclick="refreshOntology()">Reload from OpenMetadata</button></p>
-<p style="color:#666">Ask a business question. Autonomous Semantic Query Agent reads the
-OntoTek ontology (synced from OpenMetadata) and translates it into an intent JSON, which is then
-compiled to a Cube query and executed.</p>
+<header>
+  <h1>OntoTek Agent<span class="badge">BETA</span></h1>
+  <div class="meta">
+    <span>Last updated: <span id="onto-version"></span></span>
+    <span id="sync-status" class="sync" role="status"></span>
+    <button type="button" id="reload-btn" class="small" onclick="refreshOntology()">Reload Ontology</button>
+    <a href="/schema" target="_blank" rel="noopener">View raw ontology ↗</a>
+  </div>
+</header>
+<p class="intro">Ask natural-language questions across your synced semantic models.</p>
 
-<fieldset>
-  <legend>Ask the agent</legend>
-  <input id="question" type="text" placeholder="e.g. What was the box office for Sci-Fi movies?"
-         onkeydown="if(event.key==='Enter') askAgent();">
-  <div style="margin-top:0.6rem;">
-    <label for="domain-select" style="margin-right:0.4rem; color:#555;">Ontology domain:</label>
-    <select id="domain-select">{domain_options}</select>
+<div class="card">
+  <div class="ask-row">
+    <textarea id="question" rows="1" placeholder="e.g. How many Sci-Fi movies are there?" autofocus></textarea>
+    <button id="ask-btn" class="primary" onclick="askAgent()">Ask Agent</button>
+    <button type="button" onclick="clearQuestion()">Clear</button>
   </div>
-  <div style="margin-top:0.6rem;">
-    <button onclick="askAgent()">Ask</button>
-    <button onclick="showSchema()" style="margin-left:0.5rem;">View raw ontology</button>
+  <div class="options">
+    <label for="domain-select">Domain:</label>
+    <select id="domain-select"></select>
+    <span class="hint">Enter or ⌘/Ctrl+Enter to ask · Shift+Enter for a new line</span>
   </div>
-</fieldset>
+  <div class="options" id="examples">
+    <span class="muted">Try:</span>
+    <span id="example-chips" style="display:contents"></span>
+  </div>
+</div>
 
 <div id="agent-result"></div>
 
-<details>
+<details id="manual">
 <summary>Manual / advanced mode (build an intent by hand, bypassing the LLM)</summary>
-
-<fieldset>
-  <legend>Metrics</legend>
-  {metric_checks or "<em>none defined</em>"}
-</fieldset>
-
-<fieldset>
-  <legend>Dimensions</legend>
-  {dim_checks or "<em>none defined</em>"}
-</fieldset>
-
-<fieldset>
-  <legend>Filters</legend>
+<div class="card">
+  <div class="options" style="margin-top:0">
+    <label for="manual-domain">Domain:</label>
+    <select id="manual-domain"></select>
+  </div>
+  <div class="grid2">
+    <div><h4>Metrics</h4><div id="metric-list" class="term-list"></div></div>
+    <div><h4>Dimensions</h4><div id="dim-list" class="term-list"></div></div>
+  </div>
+  <h4>Filters</h4>
   <div id="filters"></div>
-  <button type="button" onclick="addFilter()">+ Add filter</button>
-</fieldset>
-
-<fieldset>
-  <legend>Intent JSON (built automatically — edit freely, e.g. to test invalid values)</legend>
-  <textarea id="intent"></textarea>
-</fieldset>
-
-<button onclick="runIntent()">Run</button>
-
-<h3>Result</h3>
-<pre id="result">(nothing run yet)</pre>
+  <button type="button" class="small" onclick="addFilter()">+ Add filter</button>
+  <h4>Intent JSON <span style="text-transform:none; letter-spacing:0">(built from the form; edit freely, e.g. to test invalid values)</span></h4>
+  <textarea id="intent" spellcheck="false"></textarea>
+  <div id="intent-check"></div>
+  <button class="primary" onclick="runIntent()">Run</button>
+  <div id="manual-result"></div>
+</div>
 </details>
 
 <script>
-const ALLOWED_VALUES = {allowed_values_js};
+let CATALOG = __CATALOG_JSON__;
+const $ = id => document.getElementById(id);
 
-async function refreshOntology() {{
-  const label = document.getElementById('onto-version');
-  label.textContent = 'reloading...';
-  const resp = await fetch('/api/ontology/refresh', {{method: 'POST'}});
-  const body = await resp.json();
-  if (!resp.ok) {{ label.textContent = 'reload failed (previous snapshot still active)'; return; }}
-  // Reload the page so the manual-mode id/value lists reflect the new snapshot.
-  location.reload();
-}}
-const FILTER_DIMS = document.querySelectorAll('#filters');
+function esc(s) {
+  const d = document.createElement('div');
+  d.textContent = s == null ? '' : String(s);
+  return d.innerHTML.replace(/"/g, '&quot;');
+}
 
-function addFilter() {{
-  const container = document.getElementById('filters');
+// ---- catalog-driven parts of the page --------------------------------------
+
+function renderSnapshot() {
+  const el = $('onto-version');
+  el.textContent = CATALOG.loaded_label;
+  el.title = `Snapshot ${CATALOG.version}, loaded ${CATALOG.loaded_full}`;
+}
+
+function renderDomainSelect(sel, firstLabel) {
+  const current = sel.value;
+  sel.innerHTML = `<option value="">${esc(firstLabel)}</option>` +
+    CATALOG.domains.map(d => `<option value="${esc(d)}">${esc(d)}</option>`).join('');
+  if (CATALOG.domains.includes(current)) sel.value = current;
+}
+
+function renderExamples() {
+  const d = $('domain-select').value;
+  const qs = d ? (CATALOG.examples[d] || [])
+               : CATALOG.domains.flatMap(x => (CATALOG.examples[x] || []).slice(0, 2));
+  $('examples').hidden = !qs.length;
+  $('example-chips').innerHTML = qs.map(q => `<button type="button" class="chip">${esc(q)}</button>`).join('');
+}
+
+function renderAll() {
+  renderSnapshot();
+  renderDomainSelect($('domain-select'), 'Auto-detect');
+  renderDomainSelect($('manual-domain'), 'All domains');
+  renderExamples();
+  renderManual();
+}
+
+function memberNames() {
+  const names = {};
+  for (const t of Object.values(CATALOG.terms)) {
+    if (t.member) names[t.member] = t.name;
+    if (t.column_member && !(t.column_member in names)) names[t.column_member] = t.name;
+  }
+  return names;
+}
+
+// ---- reload without a page refresh -----------------------------------------
+
+function flash(el, kind, text, ms) {
+  el.className = 'sync ' + kind;
+  el.textContent = text;
+  clearTimeout(el._timer);
+  el._timer = setTimeout(() => { el.className = 'sync'; el.textContent = ''; }, ms);
+}
+
+async function refreshOntology() {
+  const btn = $('reload-btn'), status = $('sync-status');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span>Reloading…';
+  try {
+    const resp = await fetch('/api/ontology/refresh', {method: 'POST'});
+    const body = await resp.json();
+    if (!resp.ok || !body.catalog) throw new Error('reload failed');
+    CATALOG = body.catalog;
+    renderAll();
+    flash(status, 'ok', '✓ Synced', 3000);
+  } catch (e) {
+    flash(status, 'bad', 'Reload failed: previous snapshot still active', 6000);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Reload Ontology';
+  }
+}
+
+// ---- asking -----------------------------------------------------------------
+
+const questionEl = $('question');
+
+function growQuestion() {
+  questionEl.style.height = 'auto';
+  questionEl.style.height = Math.min(questionEl.scrollHeight, 200) + 'px';
+  questionEl.style.overflowY = questionEl.scrollHeight > 200 ? 'auto' : 'hidden';
+}
+
+questionEl.addEventListener('input', growQuestion);
+questionEl.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); askAgent(); }
+});
+$('domain-select').addEventListener('change', renderExamples);
+$('example-chips').addEventListener('click', e => {
+  const chip = e.target.closest('.chip');
+  if (!chip) return;
+  questionEl.value = chip.textContent;
+  growQuestion();
+  askAgent();
+});
+
+function clearQuestion() {
+  questionEl.value = '';
+  growQuestion();
+  $('agent-result').innerHTML = '';
+  questionEl.focus();
+}
+
+async function askAgent() {
+  const question = questionEl.value.trim();
+  const btn = $('ask-btn'), out = $('agent-result');
+  if (!question || btn.disabled) return;
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span>Thinking…';
+  const started = Date.now();
+  const tick = () => {
+    const s = Math.round((Date.now() - started) / 1000);
+    out.innerHTML = `<p class="muted"><span class="spinner"></span>Translating your question and running the query… ${s}s</p>`;
+  };
+  tick();
+  const timer = setInterval(tick, 1000);
+  try {
+    const resp = await fetch('/ask', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({question, domain: $('domain-select').value})
+    });
+    const body = await resp.json();
+    clearInterval(timer);
+    if (body.error) { out.innerHTML = `<div class="error">${esc(body.error)}</div>`; return; }
+    showResult(out, body.generated_intent, body.result, body.chat_response);
+  } catch (e) {
+    clearInterval(timer);
+    out.innerHTML = `<div class="error">Client-side error: ${esc(e.message)}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Ask Agent';
+  }
+}
+
+// ---- result workspace: Results / Intent / Cube query tabs -------------------
+
+const NUMERIC = /^-?\d+(\.\d+)?(e[+-]?\d+)?$/i;
+
+function cell(v) {
+  if (v == null) return '';
+  if (typeof v === 'object') return JSON.stringify(v);
+  const s = String(v);
+  return NUMERIC.test(s) && s.includes('.') && s.split('.')[1].length > 4
+    ? Number(s).toLocaleString(undefined, {maximumFractionDigits: 4}) : s;
+}
+
+function columnsOf(rows) {
+  const cols = [];
+  for (const r of rows) for (const k of Object.keys(r)) if (!cols.includes(k)) cols.push(k);
+  return cols;
+}
+
+const TABLE_MAX_ROWS = 500;
+
+function tableHtml(result) {
+  const rows = result.data || [];
+  if (!rows.length) return '<p class="muted">No rows matched.</p>';
+  const cols = columnsOf(rows), names = memberNames();
+  const shown = rows.slice(0, TABLE_MAX_ROWS);
+  const numeric = cols.map(c => shown.every(r => r[c] == null || NUMERIC.test(String(r[c]))));
+  const head = cols.map((c, i) => `<th class="${numeric[i] ? 'num' : ''}" title="${esc(c)}">${esc(names[c] || c)}</th>`).join('');
+  const body = shown.map(r => '<tr>' + cols.map((c, i) =>
+    `<td class="${numeric[i] ? 'num' : ''}">${esc(cell(r[c]))}</td>`).join('') + '</tr>').join('');
+  const note = rows.length > shown.length ? `Showing ${shown.length} of ${rows.length} rows` : `${rows.length} row${rows.length === 1 ? '' : 's'}`;
+  return `<div class="toolbar"><span class="muted">${note}</span><span class="spacer"></span>
+      <button type="button" class="small" data-act="csv">Download CSV</button>
+      <button type="button" class="small" data-act="json">Download JSON</button></div>
+    <div class="table-wrap"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+function codeHtml(key, value) {
+  return `<div class="code"><button type="button" class="small copy" data-act="copy:${key}">Copy JSON</button>` +
+    `<pre>${esc(JSON.stringify(value, null, 2))}</pre></div>`;
+}
+
+function toCsv(result) {
+  const rows = result.data || [], cols = columnsOf(rows), names = memberNames();
+  const q = v => { const s = v == null ? '' : (typeof v === 'object' ? JSON.stringify(v) : String(v));
+                   return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+  return [cols.map(c => q(names[c] || c)).join(','), ...rows.map(r => cols.map(c => q(r[c])).join(','))].join('\r\n');
+}
+
+function download(name, text, type) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], {type}));
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+async function copyText(text, btn) {
+  try { await navigator.clipboard.writeText(text); }
+  catch (e) {
+    const ta = document.createElement('textarea');
+    ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+  }
+  const label = btn.textContent;
+  btn.textContent = 'Copied';
+  setTimeout(() => { btn.textContent = label; }, 1500);
+}
+
+function showResult(container, intent, result, answer) {
+  const isObj = result && typeof result === 'object';
+  const ok = isObj && result.status === 'SUCCESS';
+  let top = '';
+  if (answer && ok) top = `<div class="answer">${esc(answer)}</div>`;
+  else if (!ok) top = `<div class="error">${esc(isObj ? (result.error || result.status) : (answer || result))}</div>`;
+
+  const data = {intent, cube: isObj ? result.cube_query : undefined, result};
+  const tabs = [];
+  if (ok) tabs.push({id: 'results', label: `Results (${result.row_count ?? (result.data || []).length})`, html: tableHtml(result)});
+  if (intent) tabs.push({id: 'intent', label: 'Intent', html: codeHtml('intent', intent)});
+  if (data.cube) tabs.push({id: 'cube', label: 'Cube query', html: codeHtml('cube', data.cube)});
+  if (result != null) tabs.push({id: 'raw', label: 'Raw response', html: codeHtml('result', result)});
+
+  container.innerHTML = top + `<div class="card">` +
+    `<div class="tabs" role="tablist">${tabs.map((t, i) =>
+      `<button type="button" role="tab" class="tab${i ? '' : ' active'}" data-tab="${t.id}">${esc(t.label)}</button>`).join('')}</div>` +
+    tabs.map((t, i) => `<div class="panel" data-panel="${t.id}"${i ? ' hidden' : ''}>${t.html}</div>`).join('') +
+    `</div>`;
+
+  container.onclick = e => {
+    const tab = e.target.closest('.tab');
+    if (tab) {
+      container.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b === tab));
+      container.querySelectorAll('.panel').forEach(p => { p.hidden = p.dataset.panel !== tab.dataset.tab; });
+      return;
+    }
+    const act = e.target.closest('[data-act]');
+    if (!act) return;
+    const a = act.dataset.act;
+    if (a === 'csv') download('ontotek-result.csv', toCsv(result), 'text/csv');
+    else if (a === 'json') download('ontotek-result.json', JSON.stringify(result.data, null, 2), 'application/json');
+    else if (a.startsWith('copy:')) copyText(JSON.stringify(data[a.slice(5)], null, 2), act);
+  };
+}
+
+// ---- manual / advanced mode -------------------------------------------------
+
+function inManualDomain(t) {
+  const d = $('manual-domain').value;
+  return !d || t.domain === d;
+}
+
+function termsOf(kind) {
+  return Object.entries(CATALOG.terms).filter(([, t]) => t.kind === kind && inManualDomain(t));
+}
+
+function renderManual() {
+  const checked = new Set([...document.querySelectorAll('#manual input[type=checkbox]:checked')].map(i => i.value));
+  const row = ([id, t]) => `<label class="row"><input type="checkbox" value="${esc(id)}" data-kind="${t.kind}"` +
+    `${checked.has(id) ? ' checked' : ''}> <code>${esc(id)}</code> <span class="dim">${esc(t.name)}</span></label>`;
+  $('metric-list').innerHTML = termsOf('metric').map(row).join('') || '<em class="muted">none in this domain</em>';
+  $('dim-list').innerHTML = termsOf('dimension').map(row).join('') || '<em class="muted">none in this domain</em>';
+  document.querySelectorAll('.filter-row').forEach(r =>
+    fillFilterRow(r, r.querySelector('.f-dim').value, r.querySelector('.f-val').value));
+  syncIntent();
+}
+
+function fillFilterRow(row, dim, val) {
+  const dimSel = row.querySelector('.f-dim'), valSel = row.querySelector('.f-val');
+  dimSel.innerHTML = '<option value="">-- dimension --</option>' + termsOf('dimension')
+    .filter(([, t]) => !t.display_only)
+    .map(([id]) => `<option value="${esc(id)}">${esc(id)}</option>`).join('');
+  dimSel.value = dim;
+  if (dimSel.value !== dim) { dimSel.value = ''; val = ''; }
+  const t = CATALOG.terms[dimSel.value];
+  const values = t ? t.values || [] : [];
+  valSel.innerHTML = '<option value="">-- value --</option>' +
+    values.map(v => `<option value="${esc(v)}">${esc(v)}</option>`).join('') +
+    (val && !values.includes(val) ? `<option value="${esc(val)}">${esc(val)} (custom)</option>` : '') +
+    (dimSel.value ? '<option value="__custom__">(type a custom value…)</option>' : '');
+  valSel.value = val;
+}
+
+function addFilter() {
   const row = document.createElement('div');
   row.className = 'filter-row';
-  const dimOptions = `{filter_options}`;
-  row.innerHTML = `
-    <select class="f-dim" onchange="onDimChange(this)">
-      <option value="">-- dimension --</option>
-      ${{dimOptions}}
-    </select>
-    <select class="f-val"><option value="">-- value --</option></select>
-    <span class="remove" onclick="this.parentElement.remove(); syncIntent();">remove</span>
-  `;
-  container.appendChild(row);
-  row.querySelector('.f-dim').addEventListener('change', syncIntent);
-}}
+  row.innerHTML = '<select class="f-dim"></select><select class="f-val"></select>' +
+    '<button type="button" class="link remove">remove</button>';
+  $('filters').appendChild(row);
+  fillFilterRow(row, '', '');
+}
 
-function onDimChange(sel) {{
-  const row = sel.closest('.filter-row');
-  const valSel = row.querySelector('.f-val');
-  const values = ALLOWED_VALUES[sel.value] || [];
-  valSel.innerHTML = '<option value="">-- value --</option>' +
-    values.map(v => `<option value="${{v}}">${{v}}</option>`).join('') +
-    '<option value="__custom__">(type custom / invalid value)</option>';
-  valSel.onchange = () => {{
-    if (valSel.value === '__custom__') {{
-      const custom = prompt('Enter a custom value to test (e.g. an invalid one):', '');
-      if (custom !== null) {{
-        const opt = document.createElement('option');
-        opt.value = custom; opt.textContent = custom + ' (custom)';
-        valSel.appendChild(opt);
-        valSel.value = custom;
-      }}
-    }}
-    syncIntent();
-  }};
-}}
+$('filters').addEventListener('change', e => {
+  const row = e.target.closest('.filter-row');
+  if (e.target.classList.contains('f-dim')) fillFilterRow(row, e.target.value, '');
+  if (e.target.classList.contains('f-val') && e.target.value === '__custom__') {
+    const custom = prompt('Enter a custom value to test (e.g. an invalid one):', '');
+    fillFilterRow(row, row.querySelector('.f-dim').value, custom || '');
+  }
+  syncIntent();
+});
+$('filters').addEventListener('click', e => {
+  if (e.target.classList.contains('remove')) { e.target.closest('.filter-row').remove(); syncIntent(); }
+});
+$('manual').addEventListener('change', e => { if (e.target.type === 'checkbox') syncIntent(); });
+$('manual-domain').addEventListener('change', renderManual);
+$('intent').addEventListener('input', validateIntent);
 
-function syncIntent() {{
-  const metrics = [...document.querySelectorAll('input[name=metric]:checked')].map(i => i.value);
-  const dimensions = [...document.querySelectorAll('input[name=dimension]:checked')].map(i => i.value);
-  const filters = [...document.querySelectorAll('.filter-row')].map(row => {{
-    const dim = row.querySelector('.f-dim').value;
-    const val = row.querySelector('.f-val').value;
-    return dim && val ? {{dimension: dim, value: val}} : null;
-  }}).filter(Boolean);
-  document.getElementById('intent').value = JSON.stringify({{metrics, dimensions, filters}}, null, 2);
-}}
+function syncIntent() {
+  const ids = kind => [...document.querySelectorAll(`#manual input[data-kind=${kind}]:checked`)].map(i => i.value);
+  const filters = [...document.querySelectorAll('.filter-row')].map(row => {
+    const dimension = row.querySelector('.f-dim').value, value = row.querySelector('.f-val').value;
+    return dimension && value && value !== '__custom__' ? {dimension, value} : null;
+  }).filter(Boolean);
+  $('intent').value = JSON.stringify({metrics: ids('metric'), dimensions: ids('dimension'), filters}, null, 2);
+  validateIntent();
+}
 
-document.querySelectorAll('input[name=metric], input[name=dimension]').forEach(el => {{
-  el.addEventListener('change', syncIntent);
-}});
+// Checks the intent against the loaded ontology. Errors (not JSON, wrong
+// shape) block Run; warnings (unknown id, other domain, unlisted value) don't,
+// so invalid values can still be sent on purpose to test the server.
+function validateIntent() {
+  const out = $('intent-check'), issues = [];
+  let intent;
+  try { intent = JSON.parse($('intent').value); }
+  catch (e) { out.innerHTML = `<div class="check bad">✗ Not valid JSON: ${esc(e.message)}</div>`; return false; }
+  if (!intent || typeof intent !== 'object' || Array.isArray(intent)) {
+    issues.push(['bad', 'The intent must be an object with "metrics", "dimensions" and "filters".']);
+  } else {
+    const domain = $('manual-domain').value;
+    const list = k => Array.isArray(intent[k]) ? intent[k] : [];
+    for (const k of Object.keys(intent))
+      if (!['metrics', 'dimensions', 'filters'].includes(k)) issues.push(['warn', `Unknown key "${k}".`]);
+    for (const k of ['metrics', 'dimensions', 'filters'])
+      if (k in intent && !Array.isArray(intent[k])) issues.push(['bad', `"${k}" must be a list.`]);
+    const check = (id, kind, where) => {
+      const t = CATALOG.terms[id];
+      if (!t) issues.push(['warn', `${where}: "${id}" is not in the ontology.`]);
+      else if (kind && t.kind !== kind) issues.push(['warn', `${where}: "${id}" is a ${t.kind}, not a ${kind}.`]);
+      else if (domain && t.domain !== domain) issues.push(['warn', `${where}: "${id}" belongs to ${t.domain}, not ${domain}.`]);
+    };
+    list('metrics').forEach(id => check(id, 'metric', 'metrics'));
+    list('dimensions').forEach(id => check(id, 'dimension', 'dimensions'));
+    list('filters').forEach(f => {
+      if (!f || typeof f.dimension !== 'string' || f.value == null) {
+        issues.push(['bad', 'Each filter needs a "dimension" and a "value".']);
+        return;
+      }
+      check(f.dimension, null, 'filters');
+      const t = CATALOG.terms[f.dimension];
+      if (t && t.kind === 'dimension' && t.values && t.values.length && !t.values_truncated && !t.values.includes(String(f.value)))
+        issues.push(['warn', `filters: "${f.value}" is not a listed value of ${f.dimension} (the server may still resolve case, prefix or alias).`]);
+    });
+  }
+  out.innerHTML = issues.length
+    ? issues.map(([k, m]) => `<div class="check ${k}">${k === 'bad' ? '✗' : '⚠'} ${esc(m)}</div>`).join('')
+    : '<div class="check ok">✓ Intent matches the ontology</div>';
+  return !issues.some(([k]) => k === 'bad');
+}
 
-async function runIntent() {{
-  const resultEl = document.getElementById('result');
-  resultEl.textContent = 'Running...';
-  try {{
-    const intent = document.getElementById('intent').value;
-    JSON.parse(intent); // validate client-side first
-    const resp = await fetch('/run', {{
+async function runIntent() {
+  const out = $('manual-result');
+  if (!validateIntent()) { out.innerHTML = '<div class="error">Fix the errors above before running.</div>'; return; }
+  const intentText = $('intent').value;
+  out.innerHTML = '<p class="muted"><span class="spinner"></span>Running…</p>';
+  try {
+    const resp = await fetch('/run', {
       method: 'POST',
-      headers: {{'Content-Type': 'application/json'}},
-      body: JSON.stringify({{intent_json: intent}})
-    }});
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({intent_json: intentText})
+    });
     const text = await resp.text();
-    resultEl.textContent = text;
-  }} catch (e) {{
-    resultEl.textContent = 'Client-side error: ' + e.message;
-  }}
-}}
+    let result;
+    try { result = JSON.parse(text); } catch (e) { result = text; }
+    showResult(out, JSON.parse(intentText), result, null);
+  } catch (e) {
+    out.innerHTML = `<div class="error">Client-side error: ${esc(e.message)}</div>`;
+  }
+}
 
-async function showSchema() {{
-  const resultEl = document.getElementById('result');
-  resultEl.textContent = 'Loading...';
-  const resp = await fetch('/schema');
-  resultEl.textContent = await resp.text();
-}}
-
-function escapeHtml(str) {{
-  const div = document.createElement('div');
-  div.textContent = str;
-  return div.innerHTML;
-}}
-
-async function askAgent() {{
-  const question = document.getElementById('question').value.trim();
-  const domain = document.getElementById('domain-select').value;
-  const out = document.getElementById('agent-result');
-  if (!question) return;
-  out.innerHTML = '<p style="color:#888">Thinking...</p>';
-  try {{
-    const resp = await fetch('/ask', {{
-      method: 'POST',
-      headers: {{'Content-Type': 'application/json'}},
-      body: JSON.stringify({{question, domain}})
-    }});
-    const body = await resp.json();
-    if (body.error) {{
-      out.innerHTML = `<div class="step"><h4>Error</h4><pre>${{body.error}}</pre></div>`;
-      return;
-    }}
-    const answerHtml = body.chat_response
-      ? `<div class="step"><h4>Answer</h4><pre>${{escapeHtml(body.chat_response)}}</pre></div>`
-      : '';
-    out.innerHTML = `
-      ${{answerHtml}}
-      <div class="step"><h4>Generated intent</h4><pre>${{JSON.stringify(body.generated_intent, null, 2)}}</pre></div>
-      <div class="step"><h4>Execution result</h4><pre>${{JSON.stringify(body.result, null, 2)}}</pre></div>
-    `;
-  }} catch (e) {{
-    out.innerHTML = `<div class="step"><h4>Client-side error</h4><pre>${{e.message}}</pre></div>`;
-  }}
-}}
-
+renderAll();
 addFilter();
 syncIntent();
+growQuestion();
 </script>
 </body>
 </html>
@@ -306,6 +634,7 @@ class Handler(BaseHTTPRequestHandler):
                     "loaded_at": onto["loaded_at"],
                     "metrics": len(onto["metrics"]),
                     "dimensions": len(onto["dimensions"]),
+                    "catalog": ui_catalog(onto),
                 }), "application/json")
             except Exception:
                 self._send(500, json.dumps({"error": traceback.format_exc()}), "application/json")

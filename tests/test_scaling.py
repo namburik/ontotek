@@ -389,3 +389,75 @@ def test_metric_prompt_line_omits_cube_measure():
     onto = server.get_ontology()
     prompt, metric_ids, _ = agent._plan_prompt("average close price", onto)
     assert metric_ids and "cube measure" not in prompt
+
+
+# --- domain inference ignores function words --------------------------------
+
+def test_stopword_in_one_domain_does_not_tie_the_real_match(use_ontology):
+    raw = fixtures.small_ontology()
+    raw["dimensions"]["DIM_EXCHANGE"] = fixtures._dim(
+        "exchange", "Equities", ["NSE", "NYSE"], description="Exchange the stock is listed in.")
+    raw["dimensions"]["DIM_GENRE"]["synonyms"] = ["movies genre"]
+    onto = use_ontology(raw)
+    assert "in" not in onto["domain_vocab"]["Equities"]
+    assert agent._infer_domain("List horror movies in theaters in India", onto) == "Movies"
+
+
+def test_term_tokens_drop_stopwords():
+    meta = fixtures._dim("screen type", "Movies", ["in_theaters"],
+                         description="Where the title is shown: in theaters or on streaming.")
+    toks = server._term_tokens("DIM_SCREEN_TYPE", meta)
+    assert {"screen", "theaters", "streaming"} <= toks
+    assert not toks & {"in", "the", "or", "on", "is"}
+
+
+# --- question-scoped rules and examples --------------------------------------
+
+def test_numeric_rule_only_for_comparisons():
+    onto = server.get_ontology()
+    plain, _, _ = agent._plan_prompt("average beta by market cap", onto, "Equities")
+    numeric, _, _ = agent._plan_prompt("list tickers with beta above 1.5", onto, "Equities")
+    assert "Numeric conditions" not in plain
+    assert "Numeric conditions" in numeric
+
+
+def test_examples_capped_and_closest_to_question():
+    movies_ids = {"METRIC_ACTIVE_MOVIES", "METRIC_AVG_IMDB_RATING", "DIM_GENRE", "DIM_TITLE_KIND",
+                  "DIM_MOVIE_TITLE", "DIM_SCREEN_TYPE", "DIM_COUNTRY"}
+    examples, flagged = agent._select_examples("Movies", movies_ids, "list movies rated above 7")
+    assert not flagged and len(examples) == agent.MAX_EXAMPLES
+    assert "List movies with IMDb rating above 8" in [q for q, _, _ in examples]
+
+
+def test_prompt_cache_keys_on_question_dependent_parts():
+    onto = server.get_ontology()
+    a, _, _ = agent._plan_prompt("average beta by market cap", onto, "Equities")
+    b, _, _ = agent._plan_prompt("average beta above 1 by market cap", onto, "Equities")
+    assert a != b  # same candidates, different rules: must not share a cached prompt
+
+
+@pytest.fixture
+def counted_onto(use_ontology):
+    raw = fixtures.small_ontology()
+    tickers = fixtures._metric("active tickers", "Equities", column="symbol")
+    tickers["formula"] = "COUNT(DISTINCT stock_features.symbol)"
+    raw["metrics"]["METRIC_ACTIVE_TICKERS"] = tickers
+    return use_ontology(raw)
+
+
+def test_how_many_gets_the_count_metric(counted_onto):
+    equities = [m for m, meta in counted_onto["metrics"].items() if meta["domain"] == "Equities"]
+    i = _intent(counted_onto, [], ["DIM_TICKER_SYMBOL"], [("DIM_MARKET_CAP", "4.LARGECAP")])
+    i = agent._add_count_metric(i, "How many tickers are large cap?", counted_onto, equities)
+    assert i.metrics == ["METRIC_ACTIVE_TICKERS"] and i.dimensions == []
+
+
+def test_how_many_by_keeps_breakdown_and_chosen_metric_wins(counted_onto):
+    equities = [m for m, meta in counted_onto["metrics"].items() if meta["domain"] == "Equities"]
+    i = _intent(counted_onto, [], ["DIM_MARKET_CAP"], [])
+    i = agent._add_count_metric(i, "How many tickers per market cap?", counted_onto, equities)
+    assert i.metrics == ["METRIC_ACTIVE_TICKERS"] and i.dimensions == ["DIM_MARKET_CAP"]
+    j = _intent(counted_onto, ["METRIC_AVG_BETA"], [], [])
+    assert agent._add_count_metric(j, "How many ... beta", counted_onto, equities).metrics == ["METRIC_AVG_BETA"]
+    k = _intent(counted_onto, [], ["DIM_TICKER_SYMBOL"], [])
+    assert agent._add_count_metric(k, "List tickers", counted_onto, equities).metrics == []

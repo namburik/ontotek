@@ -82,9 +82,28 @@ def tokenize(text):
     return set(_WORD_RE.findall(str(text).lower()))
 
 
+# Function words that carry no meaning about a term or domain. Descriptions
+# are full of them, so without this filter a question word like "in" can match
+# one domain's vocabulary, tie the real match ("movies") and leave the
+# question with no domain at all — every dimension of every domain in the prompt.
+STOPWORDS = frozenset(
+    "a an the and or but nor of in on at to for from by with without into onto "
+    "over under about as is are was were be been being has have had do does did "
+    "it its this that these those there their they them he she his her we our "
+    "you your i me my which who whom what when where why how than then so if "
+    "not no also only just such can will would should could may might".split()
+)
+
+
+def content_tokens(text):
+    """tokenize() minus STOPWORDS."""
+    return tokenize(text) - STOPWORDS
+
+
 def _term_tokens(term_id, meta):
     """Words a question might use to name this term: id words (minus the
-    DIM_/METRIC_ prefix), display name, synonyms, description, relation names."""
+    DIM_/METRIC_ prefix), display name, synonyms, description, relation names.
+    Stopwords are dropped (see STOPWORDS)."""
     words = set(term_id.lower().split("_")[1:])
     words |= tokenize(meta.get("name", ""))
     for syn in meta.get("synonyms", []):
@@ -97,7 +116,7 @@ def _term_tokens(term_id, meta):
             continue
         for t in targets:
             words |= tokenize(t.get("name", ""))
-    return words
+    return words - STOPWORDS
 
 
 def _build_snapshot(raw):
@@ -117,7 +136,7 @@ def _build_snapshot(raw):
             toks = _term_tokens(term_id, meta)
             term_tokens[term_id] = frozenset(toks)
             if meta.get("domain"):
-                domain_vocab[meta["domain"]] |= toks | tokenize(meta["domain"])
+                domain_vocab[meta["domain"]] |= toks | content_tokens(meta["domain"])
             for key in ("cube_measure", "cube_dimension"):
                 if meta.get(key):
                     member_to_term.setdefault(meta[key], term_id)

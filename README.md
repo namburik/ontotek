@@ -310,7 +310,7 @@ any of these ways:
 
 - automatically, once the snapshot is older than `ONTOLOGY_TTL_SECONDS`
   (default 300; `0` turns this off);
-- through the **Reload from OpenMetadata** button in the test UI
+- through the **Reload Ontology** button in the test UI
   (`POST /api/ontology/refresh`);
 - through the `reload_ontology` MCP tool.
 
@@ -330,6 +330,7 @@ result's columns.
 | `ONTOTEK_MAX_CANDIDATES` | 30 | Most metrics (and, separately, dimensions) a question can see. A domain at or under this size is passed through whole. |
 | `ONTOTEK_PROMPT_VALUES_CAP` | 20 | A dimension with more values than this lists only the values matching the question. |
 | `ONTOTEK_PROMPT_TOKEN_BUDGET` | 5000 | Token limit for the system prompt, estimated at 3 characters per token (conservative for IDs and JSON). Above it, the lowest-scored candidates are dropped from both the prompt and the schema. |
+| `ONTOTEK_MAX_EXAMPLES` | 2 | Worked examples per intent prompt: the ones closest to the question. Rules for numeric comparisons and free-text fields are added only when the question or its terms need them. |
 | `ONTOTEK_SYNTHESIS_TOKEN_BUDGET` | `OLLAMA_NUM_CTX` − 1200 | Token limit for the answer writer's whole input. Above it, rows (at most 20, cells clipped to 200 chars) are halved, then field descriptions dropped, then cells clipped further, so Ollama never truncates the system prompt. |
 | `ONTOTEK_MAX_ALLOWED_VALUES` | 10000 | Distinct values cached per dimension. For a column with more, a value outside the cache is checked with a parameterized query against the column before it is rejected. |
 | `OLLAMA_NUM_CTX` | 8192 | Context window shared by the intent and synthesis calls. |

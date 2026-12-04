@@ -320,34 +320,43 @@ def _dimension_line(did, meta, hints) -> str:
     )
 
 
-_PROMPT_RULES = [
+# Rules always sent. Kept short: on a 3B model the fixed text was ~65% of
+# the prompt. Rules that only matter for some questions are added only then
+# (see _rules_for).
+_CORE_RULES = [
     "",
-    "Allowed values often carry a prefix (e.g. \"4.SP\" for \"S&P\", \"4.LARGECAP\" for "
-    "\"Large Market Cap\"). Copy the EXACT literal string into \"value\" — never strip "
-    "or paraphrase it. If nothing matches, pass the user's value verbatim; a downstream "
-    "check will reject it if it's invalid.",
-    "If the question names several values of one dimension (e.g. \"Crime & Thriller\"), "
-    "emit ONE filter per value — never join them into a single \"value\" string.",
-    "If the question names a category value, it MUST appear in \"filters\" — don't just "
-    "put the dimension in \"dimensions\" and drop the value. If it doesn't need a filter, "
-    "leave filters empty; if it doesn't name a metric/dimension above, leave that list empty.",
-    "A \"free text, display only\" dimension (e.g. a description) goes in \"dimensions\" to be "
-    "shown, never in \"filters\". To show it for a named item, also add a filter on the item's "
-    "identifying dimension (e.g. the title): \"show the description of X\" -> "
-    "dimensions [the description id], filters [the title id = X].",
-    "A dimension you FILTER on does NOT also go in \"dimensions\" — the filter already "
-    "fixes its value — unless the question asks for a breakdown by it (\"by\", \"per\", "
-    "\"each\"). \"dimensions\" is only for what the answer is grouped by or lists.",
-    "For \"list\"/\"show\"/\"which\" questions, put the identifying dimension (e.g. the "
-    "title or symbol) in \"dimensions\" (metrics can be empty). For \"how many\"/average "
-    "questions with no \"by\", leave \"dimensions\" empty.",
-    "A filter's \"dimension\" may also be a METRIC_* id — this filters that metric's raw "
-    "value with a comparison operator. ALWAYS set \"operator\" explicitly and put the bare "
-    "number in \"value\" (no symbols, no words): below/under/less than/< -> lt, at most/no "
-    "more than/<= -> lte, above/over/greater than/more than/> -> gt, at least/no less "
-    "than/>= -> gte, not equal to/different from -> ne, exactly/no comparison word -> equals.",
-    "",
+    "Rules:",
+    "- Filter values: copy the EXACT listed string, prefix included (\"S&P\" -> \"4.SP\", "
+    "\"large cap\" -> \"4.LARGECAP\"). If no listed value matches, copy the user's words.",
+    "- One filter per value: \"Crime & Thriller\" -> two filters, \"Crime\" and \"Thriller\".",
+    "- A category value the question names MUST be a filter. Leave a list empty when nothing applies.",
+    "- \"dimensions\" is only what the answer is grouped by or lists. A filtered field goes there "
+    "only for \"by\"/\"per\"/\"each\".",
+    "- \"list\"/\"show\"/\"which\": the identifying dimension (title, symbol) in \"dimensions\". "
+    "\"how many\"/\"average\" without \"by\": the count/average metric, no dimensions.",
 ]
+_DISPLAY_ONLY_RULE = (
+    "- A \"free text, display only\" dimension is never a filter. To show it for an item, filter on "
+    "the item's title/symbol: \"description of X\" -> dimensions [description id], filters [title id = X]."
+)
+_NUMERIC_RULE = (
+    "- Numeric conditions (\"beta > 1.5\", \"rating above 8\") filter on the METRIC_* id, with the bare "
+    "number in \"value\" and \"operator\" always set: above/over/more than/> gt, at least/>= gte, "
+    "below/under/less than/< lt, at most/<= lte, not/different from ne. DIM_* filters only use equals."
+)
+_COMPARISON_RE = re.compile(
+    r"\d|[<>]|\b(above|below|over|under|greater|less|more than|fewer|at least|at most|exceed\w*)\b", re.I
+)
+
+
+def _rules_for(question, onto, dim_ids):
+    rules = list(_CORE_RULES)
+    if any(onto["dimensions"][d].get("display_only") for d in dim_ids):
+        rules.append(_DISPLAY_ONLY_RULE)
+    if _COMPARISON_RE.search(question):
+        rules.append(_NUMERIC_RULE)
+    return rules + [""]
+
 
 def _f(dimension, value, operator=None):
     item = {"dimension": dimension}
@@ -407,23 +416,47 @@ def _examples_for(domain, candidate_ids):
     return [ex for d in domains for ex in _WORKED_EXAMPLES[d] if _example_ids(ex[2]) <= candidate_ids]
 
 
-def _render_examples(domain, candidate_ids):
-    """Domain-matched examples; if none qualify (e.g. a domain with no
-    examples yet), the first domain's, flagged as structure-only."""
+# Worked examples per prompt. The closest ones to the question teach the
+# most; the rest were ~1,000 characters of every prompt.
+MAX_EXAMPLES = int(os.environ.get("ONTOTEK_MAX_EXAMPLES", "2"))
+
+
+def _select_examples(domain, candidate_ids, question=""):
+    """(examples, structure_only): the MAX_EXAMPLES qualifying examples most
+    like the question (shared content words, plus a bonus for a numeric-filter
+    example when the question has a comparison), in their original order. If
+    none qualify, the first domain's, flagged as structure-only."""
     chosen = _examples_for(domain, candidate_ids)
-    if chosen:
-        lines = ["Worked examples:"]
-    else:
-        chosen = next(iter(_WORKED_EXAMPLES.values()))
+    structure_only = not chosen
+    if structure_only:
+        chosen = list(next(iter(_WORKED_EXAMPLES.values())))
+    words = _tokenize(question) - ontotek_server.STOPWORDS
+    comparison = bool(_COMPARISON_RE.search(question))
+
+    def score(example):
+        q, note, answer = example
+        overlap = len(words & (_tokenize(q) | _tokenize(note or "")))
+        numeric = any(f.get("operator") for f in answer["filters"])
+        return overlap + (2 if comparison and numeric else 0)
+
+    ranked = sorted(range(len(chosen)), key=lambda i: (-score(chosen[i]), i))
+    return tuple(chosen[i] for i in sorted(ranked[:MAX_EXAMPLES])), structure_only
+
+
+def _render_examples(domain, candidate_ids, question=""):
+    examples, structure_only = _select_examples(domain, candidate_ids, question)
+    if structure_only:
         lines = ["Worked examples (JSON STRUCTURE only — their ids are from another domain; "
                  "always use the ids listed above):"]
-    for question, note, answer in chosen:
-        lines.append(f'  Q: "{question}"' + (f" ({note})" if note else ""))
+    else:
+        lines = ["Worked examples:"]
+    for q, note, answer in examples:
+        lines.append(f'  Q: "{q}"' + (f" ({note})" if note else ""))
         lines.append(f"  A: {json.dumps(answer, ensure_ascii=False)}")
     return lines
 
 
-def _render_system_prompt(onto, domain, metric_ids, dim_ids, value_hints) -> str:
+def _render_system_prompt(onto, domain, metric_ids, dim_ids, value_hints, question="") -> str:
     """Prompt over ONLY the given candidate ids. `value_hints` is
     ((dim_id, (values...)), ...) for high-cardinality dimensions."""
     hints = dict(value_hints)
@@ -443,8 +476,8 @@ def _render_system_prompt(onto, domain, metric_ids, dim_ids, value_hints) -> str
     lines.append("Available dimensions:")
     for did in dim_ids:
         lines.append(_dimension_line(did, onto["dimensions"][did], hints.get(did, ())))
-    lines += _PROMPT_RULES
-    lines += _render_examples(domain, set(metric_ids) | set(dim_ids))
+    lines += _rules_for(question, onto, dim_ids)
+    lines += _render_examples(domain, set(metric_ids) | set(dim_ids), question)
     return "\n".join(lines)
 
 
@@ -452,13 +485,16 @@ _PROMPT_CACHE = OrderedDict()
 _PROMPT_CACHE_MAX = 512
 
 
-def _build_system_prompt(onto, domain, metric_ids, dim_ids, value_hints=()) -> str:
-    """Cached on (snapshot version, domain, ids, hints) — a reload changes
-    the version, so a stale prompt is never served after a refresh."""
-    key = (onto["version"], domain, metric_ids, dim_ids, value_hints)
+def _build_system_prompt(onto, domain, metric_ids, dim_ids, value_hints=(), question="") -> str:
+    """Cached on everything the text depends on: snapshot version (so a
+    reload never serves a stale prompt), domain, ids, hints, and the parts
+    chosen from the question (which conditional rules, which examples)."""
+    examples, _ = _select_examples(domain, set(metric_ids) | set(dim_ids), question)
+    key = (onto["version"], domain, metric_ids, dim_ids, value_hints,
+           tuple(_rules_for(question, onto, dim_ids)), tuple(ex[0] for ex in examples))
     prompt = _PROMPT_CACHE.get(key)
     if prompt is None:
-        prompt = _render_system_prompt(onto, domain, metric_ids, dim_ids, value_hints)
+        prompt = _render_system_prompt(onto, domain, metric_ids, dim_ids, value_hints, question)
         _PROMPT_CACHE[key] = prompt
         while len(_PROMPT_CACHE) > _PROMPT_CACHE_MAX:
             _PROMPT_CACHE.popitem(last=False)
@@ -488,7 +524,7 @@ def _plan_prompt(question: str, onto, domain=None):
     while True:
         metric_ids = tuple(sorted(metric_scores))
         dim_ids = tuple(sorted(dim_scores))
-        prompt = _build_system_prompt(onto, domain, metric_ids, dim_ids, hints_for(dim_ids))
+        prompt = _build_system_prompt(onto, domain, metric_ids, dim_ids, hints_for(dim_ids), question)
         if _estimate_tokens(prompt) <= PROMPT_TOKEN_BUDGET or not (metric_scores or dim_scores):
             return prompt, metric_ids, dim_ids
         # Drop ~20% of the lowest-scored candidates (from the larger section first).
@@ -727,6 +763,28 @@ def _canonicalize_category_filters(intent, onto):
 _BREAKDOWN_RE = re.compile(r"\b(by|per|each|breakdown|broken down|split)\b", re.I)
 
 
+_HOW_MANY_RE = re.compile(r"\b(how many|number of|count of)\b", re.I)
+
+
+def _add_count_metric(intent, question: str, onto, candidate_metric_ids):
+    """"How many ..." with no metric chosen: adds the candidate metric whose
+    formula is a COUNT (e.g. METRIC_ACTIVE_TICKERS), if there is exactly one,
+    and — unless a breakdown is asked for — drops the grouping, so the answer
+    is one count. Without this the model lists the items or returns the
+    filtered value itself (seen live: "How many tickers are in the Markup
+    stage?" -> 383 ticker rows, or one row reading "Markup")."""
+    if intent.metrics or not _HOW_MANY_RE.search(question):
+        return intent
+    counts = [m for m in candidate_metric_ids
+              if str(onto["metrics"].get(m, {}).get("formula", "")).strip().upper().startswith("COUNT(")]
+    if len(counts) != 1:
+        return intent
+    intent.metrics = counts
+    if not _BREAKDOWN_RE.search(question):
+        intent.dimensions = []
+    return intent
+
+
 def _drop_redundant_grouping(intent, question: str, onto):
     """Removes a DIM_* from "dimensions" when it is also an equals-filter,
     unless the question asks for a breakdown ("by", "per", "each", ...).
@@ -868,6 +926,7 @@ def build_intent_from_question(question: str, domain=None):
     intent = _add_default_filters(intent, question, onto, dim_ids)
     intent = _contradictory_filters_to_grouping(intent, onto)
     intent = _add_requested_breakdown(intent, question, onto, dim_ids)
+    intent = _add_count_metric(intent, question, onto, metric_ids)
     intent = _drop_redundant_grouping(intent, question, onto)
     intent = _drop_garbage_duplicate_filters(intent, onto)
     return _repair_metric_filters(intent, question, onto)

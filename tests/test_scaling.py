@@ -331,3 +331,61 @@ def test_requested_breakdown_added(movies_onto):
     i = agent._add_requested_breakdown(i, "Average box office by market cap for Sci-Fi",
                                        movies_onto, ["DIM_MARKET_CAP", "DIM_GENRE", "DIM_TITLE_KIND"])
     assert i.dimensions == ["DIM_MARKET_CAP"]
+
+
+# --- synthesis input stays within the context window ------------------------
+
+class _CaptureLLM:
+    def __init__(self, reply="Here are the results."):
+        self.reply, self.messages = reply, None
+
+    def invoke(self, messages):
+        self.messages = messages
+        return SimpleNamespace(content=self.reply)
+
+
+def _wide_rows(n_rows, n_cols, cell_chars):
+    return [{f"T.col{c}": f"row {r} " + "x" * cell_chars for c in range(n_cols)} for r in range(n_rows)]
+
+
+def _synthesis_tokens(messages):
+    return sum(agent._estimate_tokens(m.content) for m in messages)
+
+
+def test_wide_result_fits_synthesis_budget(monkeypatch):
+    llm = _CaptureLLM()
+    monkeypatch.setattr(agent, "_base_llm", lambda **kw: llm)
+    rows = _wide_rows(500, 12, 5000)  # long free-text cells, far over num_ctx
+    agent.synthesize_answer("list them", {"status": "SUCCESS", "data": rows, "row_count": 500})
+    system, user = llm.messages
+    assert system.content == agent._SYNTHESIS_SYSTEM_PROMPT  # the rules are never what gets cut
+    assert _synthesis_tokens(llm.messages) <= agent.SYNTHESIS_TOKEN_BUDGET
+    data = json.loads(user.content.split("DATA:\n", 1)[1])
+    assert data["row_count"] == 500 and data["truncated"] is True
+    assert 1 <= data["rows_shown"] == len(data["rows"]) <= agent.MAX_ROWS_FOR_SYNTHESIS
+    assert all(len(v) <= agent.CELL_MAX_CHARS for row in data["rows"] for v in row)
+
+
+def test_small_result_is_sent_whole_as_a_table(monkeypatch):
+    llm = _CaptureLLM()
+    monkeypatch.setattr(agent, "_base_llm", lambda **kw: llm)
+    rows = [{"T.symbol": "AAA", "T.price": 1.5}, {"T.symbol": "BBB", "T.price": 2}]
+    agent.synthesize_answer("prices?", {"status": "SUCCESS", "data": rows})
+    data = json.loads(llm.messages[1].content.split("DATA:\n", 1)[1])
+    assert data == {"row_count": 2, "rows_shown": 2, "truncated": False,
+                    "columns": ["T.symbol", "T.price"], "rows": [["AAA", 1.5], ["BBB", 2]]}
+
+
+def test_tight_budget_drops_descriptions_and_clips_cells(monkeypatch):
+    monkeypatch.setattr(agent, "SYNTHESIS_TOKEN_BUDGET",
+                        agent._estimate_tokens(agent._SYNTHESIS_SYSTEM_PROMPT) + 150)
+    fields = [{"column": "T.col0", "name": "zero", "description": "d" * 200}]
+    content, sample = agent._fit_synthesis_input("q", fields, _wide_rows(40, 1, 400), 40)
+    assert len(sample) == 1 and '"description"' not in content
+    assert agent._estimate_tokens(content) <= 150
+
+
+def test_metric_prompt_line_omits_cube_measure():
+    onto = server.get_ontology()
+    prompt, metric_ids, _ = agent._plan_prompt("average close price", onto)
+    assert metric_ids and "cube measure" not in prompt

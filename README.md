@@ -329,7 +329,8 @@ result's columns.
 |---|---|---|
 | `ONTOTEK_MAX_CANDIDATES` | 30 | Most metrics (and, separately, dimensions) a question can see. A domain at or under this size is passed through whole. |
 | `ONTOTEK_PROMPT_VALUES_CAP` | 20 | A dimension with more values than this lists only the values matching the question. |
-| `ONTOTEK_PROMPT_TOKEN_BUDGET` | 5000 | Approximate token limit for the system prompt. Above it, the lowest-scored candidates are dropped from both the prompt and the schema. |
+| `ONTOTEK_PROMPT_TOKEN_BUDGET` | 5000 | Token limit for the system prompt, estimated at 3 characters per token (conservative for IDs and JSON). Above it, the lowest-scored candidates are dropped from both the prompt and the schema. |
+| `ONTOTEK_SYNTHESIS_TOKEN_BUDGET` | `OLLAMA_NUM_CTX` − 1200 | Token limit for the answer writer's whole input. Above it, rows (at most 20, cells clipped to 200 chars) are halved, then field descriptions dropped, then cells clipped further, so Ollama never truncates the system prompt. |
 | `ONTOTEK_MAX_ALLOWED_VALUES` | 10000 | Distinct values cached per dimension. For a column with more, a value outside the cache is checked with a parameterized query against the column before it is rejected. |
 | `OLLAMA_NUM_CTX` | 8192 | Context window shared by the intent and synthesis calls. |
 

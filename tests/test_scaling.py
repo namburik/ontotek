@@ -461,3 +461,46 @@ def test_how_many_by_keeps_breakdown_and_chosen_metric_wins(counted_onto):
     assert agent._add_count_metric(j, "How many ... beta", counted_onto, equities).metrics == ["METRIC_AVG_BETA"]
     k = _intent(counted_onto, [], ["DIM_TICKER_SYMBOL"], [])
     assert agent._add_count_metric(k, "List tickers", counted_onto, equities).metrics == []
+
+
+# --- multi-value dimensions (genres) are filter-only ------------------------
+
+def test_multi_value_dimension_is_filter_only_in_schema(movies_onto):
+    dims = tuple(sorted(movies_onto["dimensions"]))
+    model = agent._intent_model((), dims, agent._filter_only_ids(movies_onto, dims))
+    model(filters=[{"dimension": "DIM_GENRE", "value": "Crime"}])
+    with pytest.raises(Exception):
+        model(dimensions=["DIM_GENRE"])
+
+
+def test_multi_value_dimension_marked_filter_only_in_prompt(movies_onto):
+    prompt, _, _ = agent._plan_prompt("box office by genre", movies_onto, "Movies")
+    line = next(l for l in prompt.splitlines() if l.strip().startswith("DIM_GENRE"))
+    assert "filter only" in line
+
+
+def test_breakdown_never_adds_multi_value_dimension(movies_onto):
+    i = _intent(movies_onto, ["METRIC_BOX_OFFICE_NET"], [], [])
+    i = agent._add_requested_breakdown(i, "box office by genre", movies_onto, ["DIM_GENRE"])
+    assert i.dimensions == []
+
+
+def test_server_rejects_grouping_by_multi_value_dimension(movies_onto):
+    out = server.compile_and_execute_intent(json.dumps(
+        {"metrics": ["METRIC_BOX_OFFICE_NET"], "dimensions": ["DIM_GENRE"], "filters": []}))
+    assert "can filter results but not group them" in out
+
+
+def test_multi_value_filter_matches_whole_element(movies_onto, monkeypatch):
+    sent = {}
+
+    def fake_get(url, params, headers, timeout):
+        sent.update(json.loads(params["query"]))
+        return SimpleNamespace(status_code=200, json=lambda: {"data": []})
+
+    monkeypatch.setattr(server.requests, "get", fake_get)
+    server.compile_and_execute_intent(json.dumps(
+        {"metrics": ["METRIC_BOX_OFFICE_NET"], "dimensions": [],
+         "filters": [{"dimension": "DIM_GENRE", "value": "Crime"}]}))
+    assert sent["filters"] == [{"member": "MovietekCatalog.genres", "operator": "contains",
+                                "values": ['"Crime"']}]

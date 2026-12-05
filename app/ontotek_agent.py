@@ -87,16 +87,19 @@ def _empty_list_field():
 
 
 @lru_cache(maxsize=256)
-def _intent_model(metric_ids: tuple, dim_ids: tuple):
+def _intent_model(metric_ids: tuple, dim_ids: tuple, filter_only_ids: tuple = ()):
     """IntentOutput whose Literal enums cover ONLY this question's candidate
     ids — Ollama compiles a JSON-schema grammar from it, so its size is
     bounded by MAX_CANDIDATES, not by the size of the catalog. Cached on the
-    sorted id tuples so a repeated candidate set reuses the same model."""
+    sorted id tuples so a repeated candidate set reuses the same model.
+    `filter_only_ids` (multi-value dimensions such as genres) are left out of
+    "dimensions", so the model can filter on them but never group by them."""
     metrics_field = (
         (List[Literal[metric_ids]], Field(default_factory=list)) if metric_ids else _empty_list_field()
     )
+    group_ids = tuple(d for d in dim_ids if d not in filter_only_ids)
     dims_field = (
-        (List[Literal[dim_ids]], Field(default_factory=list)) if dim_ids else _empty_list_field()
+        (List[Literal[group_ids]], Field(default_factory=list)) if group_ids else _empty_list_field()
     )
     # A filter's "dimension" field accepts either namespace: a DIM_* id
     # (category, operator must be "equals") or a METRIC_* id (numeric
@@ -303,19 +306,26 @@ def _value_hints(question: str, meta, exact_hits):
     return tuple(hints[:MAX_VALUE_HINTS])
 
 
+def _filter_only_ids(onto, dim_ids):
+    """Multi-value dimensions (a title has several genres): grouping by one
+    yields a row per value COMBINATION, so they are filter-only."""
+    return tuple(d for d in dim_ids if onto["dimensions"][d].get("multi_value"))
+
+
 def _dimension_line(did, meta, hints) -> str:
     context = _business_context(meta)
     rel = _relations_suffix(meta)
     if meta.get("display_only"):
         return f"  {did}{context} — free text, display only (never use in filters){rel}"
+    use = "filter only, never in \"dimensions\"; " if meta.get("multi_value") else ""
     allowed = meta.get("allowed_values", [])
     if len(allowed) <= PROMPT_VALUES_CAP and not meta.get("values_truncated"):
         values = " | ".join(str(v) for v in allowed)
-        return f"  {did}{context} — allowed values: {values}{rel}"
+        return f"  {did}{context} — {use}allowed values: {values}{rel}"
     total = f"{len(allowed)}+" if meta.get("values_truncated") else str(len(allowed))
     shown = f"matching values: {' | '.join(hints)}; " if hints else ""
     return (
-        f"  {did}{context} — {shown}({total} values total — copy the user's value "
+        f"  {did}{context} — {use}{shown}({total} values total — copy the user's value "
         f"verbatim if not shown){rel}"
     )
 
@@ -838,7 +848,9 @@ def _add_requested_breakdown(intent, question: str, onto, candidate_dim_ids):
         for phrase in (" ".join(words), words[0]):
             found = [
                 d for d in candidate_dim_ids
-                if not onto["dimensions"][d].get("display_only") and phrase in _dimension_names(d, onto["dimensions"][d])
+                if not onto["dimensions"][d].get("display_only")
+                and not onto["dimensions"][d].get("multi_value")
+                and phrase in _dimension_names(d, onto["dimensions"][d])
             ]
             if len(found) == 1:
                 if found[0] not in intent.dimensions:
@@ -910,7 +922,8 @@ def build_intent_from_question(question: str, domain=None):
     if domain not in onto["domain_vocab"]:
         domain = _infer_domain(question, onto)
     system_prompt, metric_ids, dim_ids = _plan_prompt(question, onto, domain)
-    llm = _base_llm().with_structured_output(_intent_model(metric_ids, dim_ids))
+    llm = _base_llm().with_structured_output(
+        _intent_model(metric_ids, dim_ids, _filter_only_ids(onto, dim_ids)))
     messages = [SystemMessage(content=system_prompt), HumanMessage(content=question)]
     intent = llm.invoke(messages)
     for _ in range(MAX_FILTER_REPAIR_ATTEMPTS):

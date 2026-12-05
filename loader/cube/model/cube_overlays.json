@@ -1,5 +1,5 @@
 {
-  "_comment": "Hand-curated additions the dynamic model generator (globals.py) can't derive from column metadata alone: joins that aren't enforced FK constraints, columns to exclude, and dimensions over a column type globals.py's TYPE_MAP skips (e.g. a JSON array). Simple single-column metric measures (avg/countDistinct) are auto-derived from OntoTekSemantics tags + the ontotekAggregation custom property — see globals.py's _build_extra_measures — so they no longer need hand-authoring here; this file's own extra_measures list is only for a metric that genuinely can't be expressed that way (multi-column formula, a WHERE condition, etc.), combined with the auto-derived ones rather than replacing them. Keyed by Cube name (PascalCase), matching to_cube_name() in globals.py.",
+  "_comment": "Hand-curated additions the dynamic model generator (globals.py) can't derive from column metadata alone: joins that aren't enforced FK constraints, columns to exclude, and dimensions over a column type globals.py's TYPE_MAP skips (e.g. a JSON array). Simple single-column metric measures (avg/countDistinct) are auto-derived from OntoTekSemantics tags + the ontotekAggregation custom property — see globals.py's _build_extra_measures — so they no longer need hand-authoring here; this file's own extra_measures list is only for a metric that genuinely can't be expressed that way (multi-column formula, a WHERE condition, etc.), combined with the auto-derived ones rather than replacing them. An extra dimension with a \"column\" key replaces that column's auto-derived dimension, and ontology_loader.py reads the same \"sql\" for the column's allowed values and value_exists check, so a cleaned-up value means the same thing in the prompt, the allowlist and the query. Keyed by Cube name (PascalCase), matching to_cube_name() in globals.py.",
   "TamashaTitleGlobal": {
     "extra_dimensions": [
       {
@@ -24,6 +24,36 @@
         "name": "TamashaTitleLocal",
         "sql": "{CUBE}.tamasha_title_id = {TamashaTitleLocal}.tamasha_title_id",
         "relationship": "one_to_many"
+      }
+    ],
+    "extra_dimensions": [
+      {
+        "_comment": "year 0 is a placeholder for an unknown release year; treat it as NULL like the other missing years.",
+        "name": "year",
+        "column": "year",
+        "sql": "NULLIF({CUBE}.year, 0)",
+        "type": "number",
+        "shown": true
+      }
+    ]
+  },
+  "TamashaTitleLocal": {
+    "extra_dimensions": [
+      {
+        "_comment": "Blank ratings become NULL, 'U/A 13+' and 'U/A 16+' are folded into 'UA13+' and 'UA16+', and 'UNRATED' into 'NR'. Plain 'UA' is the pre-2024 Indian category and stays separate.",
+        "name": "ageRating",
+        "column": "age_rating",
+        "sql": "CASE WHEN TRIM({CUBE}.age_rating) = '' THEN NULL WHEN UPPER(TRIM({CUBE}.age_rating)) = 'UNRATED' THEN 'NR' ELSE REGEXP_REPLACE(TRIM({CUBE}.age_rating), '^U/A *', 'UA') END",
+        "type": "string",
+        "shown": true
+      },
+      {
+        "_comment": "providers is a JSON array of streaming services spelled several ways ('amazonprimevideo', 'amazonprime', 'Prime Video'; 'max', 'HBO Max'; plan tiers like 'peacocktvpremium'). Each element is reduced to lowercase letters and digits and mapped to one service name; the result is the cleaned array as JSON text (NULL when empty), filterable with 'contains' like genres. Unmapped spellings pass through as-is.",
+        "name": "providers",
+        "column": "providers",
+        "sql": "(SELECT jsonb_agg(DISTINCT CASE k WHEN 'netflix' THEN 'Netflix' WHEN 'amazonprimevideo' THEN 'Prime Video' WHEN 'amazonprime' THEN 'Prime Video' WHEN 'primevideo' THEN 'Prime Video' WHEN 'jiohotstar' THEN 'JioHotstar' WHEN 'hulu' THEN 'Hulu' WHEN 'max' THEN 'Max' WHEN 'hbomax' THEN 'Max' WHEN 'paramountplus' THEN 'Paramount+' WHEN 'paramountpluspremium' THEN 'Paramount+' WHEN 'paramountplusessential' THEN 'Paramount+' WHEN 'peacocktv' THEN 'Peacock' WHEN 'peacocktvpremium' THEN 'Peacock' WHEN 'appletvplus' THEN 'Apple TV+' WHEN 'appletv' THEN 'Apple TV+' WHEN 'sonyliv' THEN 'Sony LIV' WHEN 'zee5' THEN 'ZEE5' WHEN 'youtube' THEN 'YouTube' WHEN 'disneyplus' THEN 'Disney+' WHEN 'sunnxt' THEN 'Sun NXT' WHEN 'aha' THEN 'aha' WHEN 'manoramamax' THEN 'ManoramaMAX' ELSE v END) FROM jsonb_array_elements_text({CUBE}.providers) AS p(v), LATERAL (SELECT REGEXP_REPLACE(LOWER(REPLACE(v, '+', 'plus')), '[^a-z0-9]', '', 'g') AS k) AS n)::text",
+        "type": "string",
+        "shown": true
       }
     ]
   }

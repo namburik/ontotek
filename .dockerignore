@@ -5,3 +5,5 @@ __pycache__/
 .venv-tools/
 openmetadata/
 loader/cube/
+# ontology_loader.py reads the Cube overlays for cleaned-up column values.
+!loader/cube/model/cube_overlays.json

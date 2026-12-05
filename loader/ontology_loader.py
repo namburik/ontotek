@@ -41,6 +41,7 @@ allowed_values: still a live, targeted `SELECT DISTINCT ...` per dimension
 against Postgres directly (same deliberate deviation from OpenMetadata's
 profiler as before — see the design note in README.md).
 """
+import json
 import os
 
 import psycopg2
@@ -256,12 +257,44 @@ def _pascal(column_name):
     return member[0].upper() + member[1:]
 
 
+# Overlay dimensions that replace a column's raw value with a cleaned-up SQL
+# expression (see cube_overlays.json). Cube queries that expression, so
+# allowed_values and value_exists must read it too, or the prompt would offer
+# values (e.g. '' or 'U/A 13+') that no longer match any row in Cube.
+_OVERLAYS_PATH = _HERE / "cube" / "model" / "cube_overlays.json"
+
+
+def _load_value_expressions(path=_OVERLAYS_PATH):
+    """{(table, column): SQL expression over that table} from the overlay
+    dimensions that declare a "column"."""
+    overlays = json.loads(path.read_text())
+    expressions = {}
+    for cube_name, overlay in overlays.items():
+        if cube_name.startswith("_"):
+            continue
+        for dim in overlay.get("extra_dimensions", []):
+            if dim.get("column"):
+                expressions[(cube_name, dim["column"])] = dim["sql"]
+    return expressions
+
+
+VALUE_EXPRESSIONS = _load_value_expressions()
+
+
+def _value_sql(table, column):
+    """The SQL for a column's value: its overlay expression (with {CUBE}
+    pointing at the table) or the bare column."""
+    expr = VALUE_EXPRESSIONS.get((to_cube_name(table), column))
+    return expr.replace("{CUBE}", table) if expr else column
+
+
 def fetch_distinct_values(cur, schema, table, column, limit=MAX_ALLOWED_VALUES):
     # Stringified uniformly: server.py's filter-value check (`val in
     # allowed_values`) always compares against a JSON string from the LLM, so
     # a boolean column (e.g. goldencross) returning Python True/False here
     # instead of "True"/"False" would silently make that filter unmatchable.
-    query = f"SELECT DISTINCT {column} FROM {schema}.{table} WHERE {column} IS NOT NULL ORDER BY 1 LIMIT %s"
+    expr = _value_sql(table, column)
+    query = f"SELECT DISTINCT {expr} FROM {schema}.{table} WHERE {expr} IS NOT NULL ORDER BY 1 LIMIT %s"
     cur.execute(query, (limit,))
     return [str(row[0]) for row in cur.fetchall()]
 
@@ -271,9 +304,13 @@ def fetch_distinct_array_values(cur, schema, table, column, limit=MAX_ALLOWED_VA
     movie's `genres`: ["Action", "Sci-Fi"]) — DISTINCT on the raw column
     would return whole arrays, never an individual value a filter could ever
     match, so this unnests each array first via jsonb_array_elements_text."""
+    # An overlay expression for an array column yields the cleaned array as
+    # JSON text, hence the ::jsonb.
+    expr = _value_sql(table, column)
+    array = f"({expr})::jsonb" if expr != column else column
     query = (
-        f"SELECT DISTINCT jsonb_array_elements_text({column}) FROM {schema}.{table} "
-        f"WHERE {column} IS NOT NULL ORDER BY 1 LIMIT %s"
+        f"SELECT DISTINCT jsonb_array_elements_text({array}) FROM {schema}.{table} "
+        f"WHERE {array} IS NOT NULL ORDER BY 1 LIMIT %s"
     )
     cur.execute(query, (limit,))
     return [str(row[0]) for row in cur.fetchall()]
@@ -286,9 +323,11 @@ def value_exists(service, schema, table, column, value, is_array=False):
     from OpenMetadata-tagged anchors, never from user input; `value` is
     always bound as a parameter."""
     if is_array:
-        query = (f"SELECT 1 FROM {schema}.{table} WHERE {column} ? %s LIMIT 1")
+        expr = _value_sql(table, column)
+        array = f"({expr})::jsonb" if expr != column else column
+        query = f"SELECT 1 FROM {schema}.{table} WHERE {array} ? %s LIMIT 1"
     else:
-        query = f"SELECT 1 FROM {schema}.{table} WHERE {column}::text = %s LIMIT 1"
+        query = f"SELECT 1 FROM {schema}.{table} WHERE ({_value_sql(table, column)})::text = %s LIMIT 1"
     conn = psycopg2.connect(SOURCES[service])
     try:
         conn.set_session(readonly=True, autocommit=True)

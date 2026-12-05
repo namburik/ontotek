@@ -307,6 +307,13 @@ def compile_and_execute_intent(intent_json: str) -> str:
         for dim_id in payload.get("dimensions", []):
             if dim_id in dims_meta:
                 meta = dims_meta[dim_id]
+                if meta.get("multi_value"):
+                    # Cube groups by the whole serialized array, so each row
+                    # would be a value COMBINATION (e.g. ["Crime", "Drama"]).
+                    return (
+                        f"OntoTek Error: '{dim_id}' holds several values per item — it can "
+                        f"filter results but not group them."
+                    )
                 cube_dimensions.append(meta["cube_dimension"])
 
         # 3. Resolve Filters with Strict Enum Matching (Anti-Injection Protection)
@@ -347,10 +354,13 @@ def compile_and_execute_intent(intent_json: str) -> str:
                 # string and never match a single element, so this uses
                 # Cube's "contains" (ILIKE) instead. The user-facing contract
                 # is unchanged: the model still only ever says "equals" above.
+                # The value is matched with its JSON quotes ("Fantasy"), so it
+                # can't also hit a longer element ("Sci-Fi & Fantasy").
+                multi = meta.get("multi_value")
                 cube_filters.append({
                     "member": meta["cube_dimension"],
-                    "operator": "contains" if meta.get("multi_value") else "equals",
-                    "values": [resolved_val],
+                    "operator": "contains" if multi else "equals",
+                    "values": [json.dumps(resolved_val, ensure_ascii=False) if multi else resolved_val],
                 })
 
             elif dim_id in metrics_meta:

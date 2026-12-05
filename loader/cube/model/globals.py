@@ -209,9 +209,14 @@ def load_cubes():
             overlay = OVERLAYS.get(cube_name, {})
             table_constraints = data.get("tableConstraints")
 
+            extra_dimensions = list(overlay.get("extra_dimensions", []))
+            # An overlay dimension naming a "column" replaces that column's
+            # auto-derived one (e.g. a cleaned-up value expression).
+            replaced = {d["column"] for d in extra_dimensions if d.get("column")}
             dimensions = _build_dimensions(
-                data["columns"], table_constraints, set(overlay.get("exclude_columns", []))
-            ) + list(overlay.get("extra_dimensions", []))
+                data["columns"], table_constraints,
+                set(overlay.get("exclude_columns", [])) | replaced,
+            ) + extra_dimensions
             joins = _build_fk_joins(table_constraints) + list(overlay.get("extra_joins", []))
             measures = (
                 [{"name": "count", "type": "count"}]

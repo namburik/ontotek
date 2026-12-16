@@ -77,6 +77,9 @@ def ui_catalog(onto):
         "domains": domains,
         "terms": terms,
         "examples": examples,
+        "default_domain": ontotek_agent.DEFAULT_DOMAIN,
+        "default_region": ontotek_agent.DEFAULT_REGION,
+        "region_dimension": ontotek_agent.REGION_DIMENSION,
     }
 
 
@@ -182,6 +185,8 @@ PAGE_TEMPLATE = r"""<!doctype html>
   <div class="options">
     <label for="domain-select">Domain:</label>
     <select id="domain-select"></select>
+    <label for="region-select">Region:</label>
+    <select id="region-select"></select>
     <span class="hint">Enter or ⌘/Ctrl+Enter to ask · Shift+Enter for a new line</span>
   </div>
   <div class="options" id="examples">
@@ -232,16 +237,27 @@ function renderSnapshot() {
   el.title = `Snapshot ${CATALOG.version}, loaded ${CATALOG.loaded_full}`;
 }
 
-function renderDomainSelect(sel, firstLabel) {
-  const current = sel.value;
-  sel.innerHTML = `<option value="">${esc(firstLabel)}</option>` +
+function renderDomainSelect(sel, firstLabel, firstValue = '', preferred = '') {
+  const current = sel.value || preferred;
+  sel.innerHTML = `<option value="${esc(firstValue)}">${esc(firstLabel)}</option>` +
     CATALOG.domains.map(d => `<option value="${esc(d)}">${esc(d)}</option>`).join('');
   if (CATALOG.domains.includes(current)) sel.value = current;
 }
 
+const REGION_NAMES = {IN: 'India', US: 'United States'};
+
+function renderRegionSelect() {
+  const sel = $('region-select');
+  const current = sel.value || CATALOG.default_region;
+  const codes = (CATALOG.terms[CATALOG.region_dimension] || {}).values || [];
+  sel.innerHTML = '<option value="ALL">All regions</option>' +
+    codes.map(c => `<option value="${esc(c)}">${esc(REGION_NAMES[c] || c)}</option>`).join('');
+  sel.value = codes.includes(current) ? current : 'ALL';
+}
+
 function renderExamples() {
   const d = $('domain-select').value;
-  const qs = d ? (CATALOG.examples[d] || [])
+  const qs = CATALOG.domains.includes(d) ? (CATALOG.examples[d] || [])
                : CATALOG.domains.flatMap(x => (CATALOG.examples[x] || []).slice(0, 2));
   $('examples').hidden = !qs.length;
   $('example-chips').innerHTML = qs.map(q => `<button type="button" class="chip">${esc(q)}</button>`).join('');
@@ -249,7 +265,8 @@ function renderExamples() {
 
 function renderAll() {
   renderSnapshot();
-  renderDomainSelect($('domain-select'), 'Auto-detect');
+  renderDomainSelect($('domain-select'), 'Auto-detect', 'auto', CATALOG.default_domain);
+  renderRegionSelect();
   renderDomainSelect($('manual-domain'), 'All domains');
   renderExamples();
   renderManual();
@@ -339,7 +356,7 @@ async function askAgent() {
     const resp = await fetch('/ask', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({question, domain: $('domain-select').value})
+      body: JSON.stringify({question, domain: $('domain-select').value, region: $('region-select').value})
     });
     const body = await resp.json();
     clearInterval(timer);
@@ -430,7 +447,7 @@ function showResult(container, intent, result, answer) {
 
   const data = {intent, cube: isObj ? result.cube_query : undefined, result};
   const tabs = [];
-  if (ok) tabs.push({id: 'results', label: `Results (${result.row_count ?? (result.data || []).length})`, html: tableHtml(result)});
+  if (ok) tabs.push({id: 'results', label: `Results (${result.row_count ?? (result.data || []).length}${result.row_limit_reached ? '+' : ''})`, html: tableHtml(result)});
   if (intent) tabs.push({id: 'intent', label: 'Intent', html: codeHtml('intent', intent)});
   if (data.cube) tabs.push({id: 'cube', label: 'Cube query', html: codeHtml('cube', data.cube)});
   if (result != null) tabs.push({id: 'raw', label: 'Raw response', html: codeHtml('result', result)});
@@ -647,9 +664,10 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length))
             question = body.get("question", "")
-            domain = body.get("domain") or None
             try:
-                intent = ontotek_agent.build_intent_from_question(question, domain=domain)
+                # A missing domain/region means the agent's defaults.
+                intent = ontotek_agent.build_intent_from_question(
+                    question, domain=body.get("domain"), region=body.get("region"))
                 intent_dict = intent.model_dump()
                 raw_result = ontotek_server.compile_and_execute_intent(json.dumps(intent_dict))
                 try:

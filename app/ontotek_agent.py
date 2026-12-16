@@ -61,7 +61,18 @@ PROMPT_TOKEN_BUDGET = int(os.environ.get("ONTOTEK_PROMPT_TOKEN_BUDGET", "5000"))
 DESCRIPTION_MAX_CHARS = 160
 MAX_SYNONYMS_SHOWN = 5
 
-FilterOperator = Literal["equals", "ne", "lt", "lte", "gt", "gte"]
+# Defaults for a question asked without a domain or region, set in
+# policy/policy.yaml. "auto" as the
+# domain lets _infer_domain pick; "ALL" (or any value the region dimension
+# doesn't have) as the region applies no region filter.
+DEFAULT_DOMAIN = ontotek_server.POLICY.default_domain
+DEFAULT_REGION = ontotek_server.POLICY.default_region
+REGION_DIMENSION = ontotek_server.POLICY.region_dimension
+
+# Operators the model can emit: "equals" (the field's default) plus whatever
+# policy allows. The server checks them per kind of field.
+FilterOperator = Literal[tuple(dict.fromkeys(
+    ("equals",) + ontotek_server.POLICY.filters["category"] + ontotek_server.POLICY.filters["metric"]))]
 
 _tokenize = ontotek_server.tokenize
 
@@ -908,17 +919,46 @@ def _add_default_filters(intent, question: str, onto, candidate_dim_ids):
     return intent
 
 
-def build_intent_from_question(question: str, domain=None):
-    """`domain`, when given, overrides _infer_domain's own guess (e.g. from a
-    UI dropdown where the user picked one explicitly) — an unrecognized
-    value falls back to auto-inference rather than silently scoping the
-    prompt to nothing.
+def _apply_region(intent, question: str, onto, candidate_dim_ids, region):
+    """Adds a REGION_DIMENSION = region filter (e.g. country = IN) unless the
+    question already settles the country: a country filter of its own, a
+    "by country" breakdown, or a country value or alias named in the text.
+    Does nothing where the region dimension isn't a candidate (a domain
+    without one, e.g. Equities) or the region isn't one of its values."""
+    if not region or REGION_DIMENSION not in candidate_dim_ids:
+        return intent
+    meta = onto["dimensions"][REGION_DIMENSION]
+    value = _resolve_value(region, meta)
+    item_cls = _filter_item_class(intent)
+    if value is None or item_cls is None:
+        return intent
+    if REGION_DIMENSION in intent.dimensions or any(f.dimension == REGION_DIMENSION for f in intent.filters):
+        return intent
+    # Codes count only as written ("US", not the word "us" or "in").
+    named = any(re.search(r"(?<![\w-])" + re.escape(str(v)) + r"(?![\w-])", question)
+                for v in meta.get("allowed_values", []))
+    if named or _alias_value_hits(question, meta):
+        return intent
+    intent.filters.append(item_cls(dimension=REGION_DIMENSION, operator="equals", value=value))
+    return intent
+
+
+def build_intent_from_question(question: str, domain=None, region=None):
+    """`domain` scopes the question to one OpenMetadata Domain; None means
+    DEFAULT_DOMAIN, and a value that isn't a domain (e.g. "auto") falls back
+    to _infer_domain's guess rather than scoping the prompt to nothing.
+    `region` (None means DEFAULT_REGION) becomes a country filter when the
+    question doesn't name one (see _apply_region).
 
     One ontology snapshot is read up front and used for the whole request,
     so a concurrent refresh can't mix two vocabularies mid-question. The
     prompt and the structured-output schema are both built from the same
     per-question candidate ids (see _plan_prompt)."""
     onto = ontotek_server.get_ontology()
+    if domain is None:
+        domain = DEFAULT_DOMAIN
+    if region is None:
+        region = DEFAULT_REGION
     if domain not in onto["domain_vocab"]:
         domain = _infer_domain(question, onto)
     system_prompt, metric_ids, dim_ids = _plan_prompt(question, onto, domain)
@@ -942,6 +982,7 @@ def build_intent_from_question(question: str, domain=None):
     intent = _add_count_metric(intent, question, onto, metric_ids)
     intent = _drop_redundant_grouping(intent, question, onto)
     intent = _drop_garbage_duplicate_filters(intent, onto)
+    intent = _apply_region(intent, question, onto, dim_ids, region)
     return _repair_metric_filters(intent, question, onto)
 
 
@@ -1151,5 +1192,8 @@ def synthesize_answer(question: str, result: dict) -> str:
     ]
     answer = llm.invoke(messages).content.strip()
     if _contradicts_nonzero_row_count(answer, row_count):
-        return _deterministic_fallback_answer(row_count, sample)
+        answer = _deterministic_fallback_answer(row_count, sample)
+    if result.get("row_limit_reached"):
+        # Appended here, not left to the model: row_count is only a minimum.
+        answer += f" (Only the first {row_count} results were retrieved; there are more.)"
     return answer

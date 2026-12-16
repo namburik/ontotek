@@ -504,3 +504,46 @@ def test_multi_value_filter_matches_whole_element(movies_onto, monkeypatch):
          "filters": [{"dimension": "DIM_GENRE", "value": "Crime"}]}))
     assert sent["filters"] == [{"member": "MovietekCatalog.genres", "operator": "contains",
                                 "values": ['"Crime"']}]
+
+
+# --- region: a default country filter ---------------------------------------
+
+@pytest.fixture
+def region_onto(use_ontology):
+    raw = fixtures.small_ontology()
+    raw["dimensions"]["DIM_COUNTRY"] = fixtures._dim("country", "Movies", ["IN", "US"],
+                                                     table="tamasha_title_local", column="country")
+    raw["dimensions"]["DIM_COUNTRY"]["value_aliases"] = {"india": "IN", "usa": "US", "america": "US"}
+    return use_ontology(raw)
+
+
+def _filters(intent):
+    return [(f.dimension, f.value) for f in intent.filters]
+
+
+def test_region_added_when_question_names_no_country(region_onto):
+    i = _intent(region_onto, ["METRIC_BOX_OFFICE_NET"], [], [("DIM_GENRE", "Crime")])
+    i = agent._apply_region(i, "box office for crime movies in theaters", region_onto, ["DIM_GENRE", "DIM_COUNTRY"], "IN")
+    assert ("DIM_COUNTRY", "IN") in _filters(i)
+
+
+@pytest.mark.parametrize("question, dims, filters", [
+    ("box office for crime in the US", [], []),            # code as written
+    ("box office for crime in America", [], []),           # alias
+    ("box office by country", ["DIM_COUNTRY"], []),        # breakdown
+    ("box office", [], [("DIM_COUNTRY", "US")]),           # model already filtered
+])
+def test_region_skipped_when_question_settles_country(region_onto, question, dims, filters):
+    i = _intent(region_onto, ["METRIC_BOX_OFFICE_NET"], dims, filters)
+    i = agent._apply_region(i, question, region_onto, ["DIM_COUNTRY"], "IN")
+    assert ("DIM_COUNTRY", "IN") not in _filters(i)
+
+
+def test_region_skipped_without_country_dimension_or_for_all(region_onto):
+    i = _intent(region_onto, ["METRIC_AVG_ALPHA"], [], [])
+    assert agent._apply_region(i, "average alpha", region_onto, ["DIM_MARKET_CAP"], "IN").filters == []
+    assert agent._apply_region(i, "box office", region_onto, ["DIM_COUNTRY"], "ALL").filters == []
+
+
+def test_defaults_are_movies_and_india():
+    assert agent.DEFAULT_DOMAIN == "Movies" and agent.DEFAULT_REGION == "IN"

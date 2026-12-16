@@ -20,9 +20,14 @@ _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
+from app.access_policy import load_policy
 from loader.ontology_loader import build_ontology, value_exists
 
 load_dotenv(os.path.join(_PROJECT_ROOT, ".env"))
+
+# What may be queried (policy/policy.yaml). Raises, so the server doesn't start,
+# if the file is missing or invalid.
+POLICY = load_policy()
 
 # Initialize the OntoTek AI Data Gateway
 mcp = FastMCP("OntoTek")
@@ -121,7 +126,12 @@ def _term_tokens(term_id, meta):
 
 def _build_snapshot(raw):
     """Immutable per-load snapshot: the raw ontology plus every derived index
-    the agent needs, computed once here so a request only does lookups."""
+    the agent needs, computed once here so a request only does lookups.
+    Terms the policy doesn't permit are removed first, so they reach neither
+    the prompt, the UI nor compile_and_execute_intent."""
+    raw, denied = POLICY.apply(raw)
+    for term_id, reason in sorted(denied.items()):
+        log.warning("Policy: %s hidden, %s", term_id, reason)
     metrics = raw.get("metrics", {})
     dimensions = raw.get("dimensions", {})
     version = hashlib.sha256(
@@ -298,23 +308,28 @@ def compile_and_execute_intent(intent_json: str) -> str:
         cube_filters = []
 
         # 1. Resolve Metrics -> Cube measures
+        # An id that is unknown, or hidden by policy, fails the whole request:
+        # dropping it would answer a different question than the one asked.
         for metric_id in payload.get("metrics", []):
-            if metric_id in metrics_meta:
-                meta = metrics_meta[metric_id]
-                cube_measures.append(meta["cube_measure"])
+            if metric_id not in metrics_meta:
+                return f"OntoTek Error: metric '{metric_id}' is unknown or not permitted."
+            cube_measures.append(metrics_meta[metric_id]["cube_measure"])
 
         # 2. Resolve Dimensions -> Cube dimensions
         for dim_id in payload.get("dimensions", []):
-            if dim_id in dims_meta:
-                meta = dims_meta[dim_id]
-                if meta.get("multi_value"):
-                    # Cube groups by the whole serialized array, so each row
-                    # would be a value COMBINATION (e.g. ["Crime", "Drama"]).
-                    return (
-                        f"OntoTek Error: '{dim_id}' holds several values per item — it can "
-                        f"filter results but not group them."
-                    )
-                cube_dimensions.append(meta["cube_dimension"])
+            if dim_id not in dims_meta:
+                return f"OntoTek Error: dimension '{dim_id}' is unknown or not permitted."
+            meta = dims_meta[dim_id]
+            if meta.get("multi_value") and POLICY.group_by["multi_value"] == "deny":
+                # Cube groups by the whole serialized array, so each row
+                # would be a value COMBINATION (e.g. ["Crime", "Drama"]).
+                return (
+                    f"OntoTek Error: '{dim_id}' holds several values per item — it can "
+                    f"filter results but not group them."
+                )
+            if meta.get("display_only") and POLICY.group_by["free_text"] == "deny":
+                return f"OntoTek Error: '{dim_id}' is free text — policy doesn't allow showing it."
+            cube_dimensions.append(meta["cube_dimension"])
 
         # 3. Resolve Filters with Strict Enum Matching (Anti-Injection Protection)
         # kept as an app-level check ahead of Cube, which is itself immune to
@@ -339,10 +354,10 @@ def compile_and_execute_intent(intent_json: str) -> str:
                         f"OntoTek Error: '{dim_id}' is free text — it can be shown in "
                         f"results but not used as a filter."
                     )
-                if operator != "equals":
+                if operator not in POLICY.filters["category"]:
                     return (
-                        f"OntoTek Error: '{dim_id}' is a category — only the 'equals' "
-                        f"operator is supported, not '{operator}'."
+                        f"OntoTek Error: '{dim_id}' is a category — filter operator '{operator}' "
+                        f"is not allowed. Allowed: {list(POLICY.filters['category'])}."
                     )
                 resolved_val = _resolve_or_lookup(val, meta)
                 if resolved_val is None:
@@ -365,10 +380,10 @@ def compile_and_execute_intent(intent_json: str) -> str:
 
             elif dim_id in metrics_meta:
                 meta = metrics_meta[dim_id]
-                if operator not in NUMERIC_FILTER_OPERATORS:
+                if operator not in POLICY.filters["metric"]:
                     return (
                         f"OntoTek Error: '{dim_id}' is numeric — unsupported filter "
-                        f"operator '{operator}'. Use one of: {sorted(NUMERIC_FILTER_OPERATORS)}."
+                        f"operator '{operator}'. Use one of: {sorted(POLICY.filters['metric'])}."
                     )
                 try:
                     float(val)
@@ -390,6 +405,8 @@ def compile_and_execute_intent(intent_json: str) -> str:
             "measures": cube_measures,
             "dimensions": cube_dimensions,
             "filters": cube_filters,
+            # One extra row, to tell "exactly max_rows" from "more than that".
+            "limit": POLICY.max_rows + 1,
         }
 
         # 4. Execute against Cube (Cube owns the Postgres connection + read-only role)
@@ -407,12 +424,12 @@ def compile_and_execute_intent(intent_json: str) -> str:
             }, indent=2)
 
         results = body.get("data", [])
-        return json.dumps({
-            "status": "SUCCESS",
-            "cube_query": cube_query,
-            "row_count": len(results),
-            "data": results,
-        }, indent=2, default=str)
+        response = {"status": "SUCCESS", "cube_query": cube_query}
+        if len(results) > POLICY.max_rows:
+            results = results[:POLICY.max_rows]
+            response["row_limit_reached"] = True
+        response.update(row_count=len(results), data=results)
+        return json.dumps(response, indent=2, default=str)
 
     except Exception as e:
         return json.dumps({

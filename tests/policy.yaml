@@ -1,0 +1,34 @@
+# Policy for the synthetic ontologies in fixtures.py. Not the real policy.
+version: 1
+default: deny
+domains:
+- Movies
+- Equities
+sources:
+  mltek_alpha.mltek.alpha:
+  - stock_features
+  - movietek_catalog
+  - tamasha_title_mstr
+  - tamasha_title_global
+  - tamasha_title_local
+blocked_columns: []
+filters:
+  category:
+  - equals
+  metric:
+  - equals
+  - ne
+  - lt
+  - lte
+  - gt
+  - gte
+  free_text: []
+group_by:
+  multi_value: deny
+  free_text: allow
+limits:
+  max_rows: 1000
+defaults:
+  domain: Movies
+  region: IN
+  region_dimension: DIM_COUNTRY

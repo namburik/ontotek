@@ -301,6 +301,27 @@ Value aliases are used in three places:
 
 An alias whose target isn't a real value of the column is ignored.
 
+## Access policy
+
+OpenMetadata owns what terms mean. [policy/policy.yaml](policy/policy.yaml),
+changed by pull request, owns what may be queried: domains, tables, blocked
+columns, filter operators, the row limit, and the default domain and region.
+
+- A term tagged in OpenMetadata works only if policy also allows its domain,
+  table and column. Otherwise it is hidden from the model and the UI, refused
+  by the server, and logged with the reason.
+- An unknown or refused metric or dimension fails the request. It is never
+  silently dropped.
+- A result longer than `limits.max_rows` is cut and marked
+  `row_limit_reached`.
+- The default region is added as a filter on `region_dimension`, unless the
+  question names a country or asks "by country".
+- The file is read at startup, so restart the app after changing it (in
+  Docker, rebuild the image). A missing or invalid file stops startup.
+
+The policy covers queries made through `app/server.py`. It does not cover
+anyone querying Cube directly on port 4000.
+
 ## Refreshing the vocabulary and scaling it
 
 The ontology is a snapshot that can be swapped while the app runs, not
@@ -334,6 +355,7 @@ result's columns.
 | `ONTOTEK_SYNTHESIS_TOKEN_BUDGET` | `OLLAMA_NUM_CTX` − 1200 | Token limit for the answer writer's whole input. Above it, rows (at most 20, cells clipped to 200 chars) are halved, then field descriptions dropped, then cells clipped further, so Ollama never truncates the system prompt. |
 | `ONTOTEK_MAX_ALLOWED_VALUES` | 10000 | Distinct values cached per dimension. For a column with more, a value outside the cache is checked with a parameterized query against the column before it is rejected. |
 | `OLLAMA_NUM_CTX` | 8192 | Context window shared by the intent and synthesis calls. |
+| `ONTOTEK_POLICY_PATH` | `policy/policy.yaml` | Policy file to load (see "Access policy"). |
 
 Offline tests (no services needed): `pytest tests`.
 

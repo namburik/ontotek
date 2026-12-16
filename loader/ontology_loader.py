@@ -393,6 +393,8 @@ def build_dimensions(dim_anchors, glossary_terms, cursors):
             "display_only": is_free_text,
             "service": service,
             "schema": schema,
+            # service.database.schema, matched against policy.yaml's sources
+            "source": table_fqn.rsplit(".", 1)[0],
             "table": table_name,
             "column": column_name,
             "allowed_values": allowed_values,
@@ -428,6 +430,7 @@ def build_metrics(metric_anchors, glossary_terms):
             "description": _description(term, col_desc),
             "domain": domain,
             "formula": sql_formula,
+            "source": table_fqn.rsplit(".", 1)[0],
             "table": table_name,
             "column": column_name,
             "requires_aggregation": True,

@@ -14,6 +14,8 @@ sys.path.insert(0, os.path.join(ROOT, "app"))
 sys.path.insert(0, ROOT)
 
 os.environ.setdefault("ONTOLOGY_TTL_SECONDS", "0")  # no lazy reloads mid-test
+# The synthetic ontologies use made-up tables; test_policy.py covers the real file.
+os.environ["ONTOTEK_POLICY_PATH"] = os.path.join(ROOT, "tests", "policy.yaml")
 
 import pytest  # noqa: E402
 

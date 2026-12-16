@@ -46,3 +46,9 @@ def test_page_cannot_be_broken_by_a_value(use_ontology):
     assert script.count("</script>") == 1  # only the real closing tag
     catalog = json.loads(script.split("let CATALOG = ", 1)[1].split(";\nconst $", 1)[0])
     assert "</script><script>alert(1)</script>" in catalog["terms"]["DIM_GENRE"]["values"]
+
+
+def test_page_carries_domain_and_region_defaults(use_ontology):
+    catalog = ui.ui_catalog(use_ontology(fixtures.small_ontology()))
+    assert catalog["default_domain"] == "Movies" and catalog["default_region"] == "IN"
+    assert 'id="region-select"' in ui.render_page()

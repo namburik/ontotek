@@ -1,0 +1,57 @@
+# What the OntoTek agent may query. Owned in GitHub and changed by PR.
+#
+# What a term MEANS (names, synonyms, value aliases, relations, aggregation)
+# is owned in OpenMetadata, not here.
+#
+# app/access_policy.py loads this once at startup: restart the app after a
+# change. A missing or invalid file stops the server from starting.
+
+version: 1
+
+# Anything not listed below is refused. "deny" is the only accepted value.
+default: deny
+
+# OpenMetadata Domains whose terms may be used. A term whose table has no
+# Domain is refused.
+domains:
+  - Movies
+  - Equities
+
+# service.database.schema (as in OpenMetadata) -> tables. Keep in step with
+# SOURCES/TABLES in loader/cube/model/globals.py; tests/test_policy.py checks.
+sources:
+  mltek_alpha.mltek.alpha:
+    - v_stock_features
+  tamashavibe.tamashavibe.public:
+    - tamasha_title_mstr
+    - tamasha_title_global
+    - tamasha_title_local
+
+# Columns refused even though their table is allowed, written in full:
+#   tamashavibe.tamashavibe.public.tamasha_title_global.description
+blocked_columns: []
+
+# Filter operators per kind of field. The query compiler supports no more
+# than these, so this list can be narrowed but not widened.
+filters:
+  category: [equals]
+  metric: [equals, ne, lt, lte, gt, gte]
+  free_text: []
+
+# Whether a field may be listed or grouped by. multi_value (e.g. genres) must
+# stay "deny": grouping would give one row per combination of values.
+group_by:
+  multi_value: deny
+  free_text: allow
+
+limits:
+  # Most rows one query returns. A longer result is cut and marked
+  # "row_limit_reached".
+  max_rows: 1000
+
+# Used when a question doesn't say. domain: "auto" infers it from the
+# question; region: "ALL" applies no region filter.
+defaults:
+  domain: Movies
+  region: IN
+  region_dimension: DIM_COUNTRY
